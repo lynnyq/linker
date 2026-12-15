@@ -1,0 +1,75 @@
+use linkerd_core::{LinkerError, LinkerResult};
+use serde::Deserialize;
+
+/// 客户端配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClientConfig {
+    #[serde(default)]
+    pub common: Common,
+
+    #[serde(default)]
+    pub proxies: Vec<ProxyItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Common {
+    pub server_addr: String,
+    #[serde(default = "default_server_port")]
+    pub server_port: u16,
+    pub token: Option<String>,
+    #[serde(default)]
+    pub tls_enable: bool,
+    pub client_id: Option<String>,
+}
+
+fn default_server_port() -> u16 {
+    7000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxyItem {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub proxy_type: String,
+    #[serde(default = "default_local_ip")]
+    pub local_ip: String,
+    pub local_port: u16,
+    pub remote_port: Option<u16>,
+    #[serde(default)]
+    pub custom_domains: Vec<String>,
+    pub secret_key: Option<String>,
+}
+
+fn default_local_ip() -> String {
+    "127.0.0.1".into()
+}
+
+impl ClientConfig {
+    pub fn from_file(path: &str) -> LinkerResult<Self> {
+        let content =
+            std::fs::read_to_string(path).map_err(|e| LinkerError::Config(e.to_string()))?;
+        let content = crate::interpolate::interpolate(&content);
+        let cfg: ClientConfig =
+            toml::from_str(&content).map_err(|e| LinkerError::Config(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> LinkerResult<()> {
+        if self.common.server_addr.is_empty() {
+            return Err(LinkerError::Config("server_addr is required".into()));
+        }
+        if self.common.server_port == 0 {
+            return Err(LinkerError::Config("server_port must not be 0".into()));
+        }
+        for proxy in &self.proxies {
+            if proxy.name.is_empty() {
+                return Err(LinkerError::Config("proxy name must not be empty".into()));
+            }
+            if proxy.proxy_type.is_empty() {
+                return Err(LinkerError::Config(format!("proxy '{}' missing type", proxy.name)));
+            }
+        }
+        Ok(())
+    }
+}

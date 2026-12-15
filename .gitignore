@@ -1,0 +1,11 @@
+/target
+**/target/
+.env
+.env.*
+!.env.example
+*.swp
+*.swo
+.vscode/
+.idea/
+.DS_Store
+*.log

@@ -1,0 +1,41 @@
+# Linker Client 配置示例
+# 复制为 client.toml 后根据实际情况修改
+
+[common]
+server_addr = "linker.example.com"
+server_port = 7000
+# token = "${LINKER_TOKEN}"
+# tls_enable = true
+# client_id = "my-machine-01"
+
+# TCP 代理 - 将内网 SSH 暴露到公网
+[[proxies]]
+name = "ssh"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 22
+remote_port = 6000
+
+# HTTP 代理 - 带自定义域名
+[[proxies]]
+name = "web"
+type = "http"
+local_ip = "127.0.0.1"
+local_port = 8080
+custom_domains = ["www.example.com"]
+
+# STCP 代理 - 秘密 TCP，只有知道 secret_key 才能访问
+[[proxies]]
+name = "secret-db"
+type = "stcp"
+local_ip = "127.0.0.1"
+local_port = 5432
+secret_key = "${STCP_KEY}"
+
+# XTCP 代理 - P2P 点对点穿透
+[[proxies]]
+name = "p2p-transfer"
+type = "xtcp"
+local_ip = "127.0.0.1"
+local_port = 8888
+secret_key = "${XTCP_KEY}"

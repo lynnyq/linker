@@ -1,0 +1,28 @@
+[package]
+name = "linkerd-server"
+description = "Linker server (frps replacement)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "linkerd-server"
+path = "src/main.rs"
+
+[dependencies]
+linkerd-core = { path = "../linkerd-core" }
+linkerd-config = { path = "../linkerd-config" }
+linkerd-protocol = { path = "../linkerd-protocol" }
+linkerd-yamux = { path = "../linkerd-yamux" }
+linkerd-dashboard = { path = "../linkerd-dashboard", optional = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+anyhow = { workspace = true }
+
+[features]
+default = []
+dashboard = ["dep:linkerd-dashboard"]
+full = ["dashboard"]

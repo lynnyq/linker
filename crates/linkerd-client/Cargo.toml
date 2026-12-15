@@ -1,0 +1,22 @@
+[package]
+name = "linkerd-client"
+description = "Linker client (frpc replacement)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "linkerd-client"
+path = "src/main.rs"
+
+[dependencies]
+linkerd-core = { path = "../linkerd-core" }
+linkerd-config = { path = "../linkerd-config" }
+linkerd-protocol = { path = "../linkerd-protocol" }
+linkerd-yamux = { path = "../linkerd-yamux" }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+anyhow = { workspace = true }

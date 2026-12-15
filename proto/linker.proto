@@ -1,0 +1,169 @@
+syntax = "proto3";
+package linker.protocol.v1;
+
+// ============================================================
+// 统一顶层消息 envelope
+// ============================================================
+
+message Message {
+  uint32 session_id = 1;
+  oneof payload {
+    HandshakeRequest handshake_req = 10;
+    HandshakeResponse handshake_resp = 11;
+
+    NewProxyRequest new_proxy_req = 20;
+    NewProxyResponse new_proxy_resp = 21;
+    CloseProxyRequest close_proxy_req = 22;
+    CloseProxyResponse close_proxy_resp = 23;
+
+    Heartbeat heartbeat = 30;
+    HeartbeatAck heartbeat_ack = 31;
+
+    // TCP
+    TcpProxyRequest tcp_req = 100;
+    TcpProxyResponse tcp_resp = 101;
+
+    // UDP
+    UdpProxyRequest udp_req = 102;
+    UdpProxyResponse udp_resp = 103;
+
+    // HTTP
+    HttpProxyRequest http_req = 110;
+    HttpProxyResponse http_resp = 111;
+
+    // STCP
+    StcpProxyRequest stcp_req = 120;
+    StcpProxyResponse stcp_resp = 121;
+
+    // XTCP
+    XtcpNatTypeRequest xtcp_nat_req = 130;
+    XtcpNatTypeResponse xtcp_nat_resp = 131;
+    XtcpBindRequest xtcp_bind_req = 132;
+    XtcpBindResponse xtcp_bind_resp = 133;
+  }
+}
+
+// ============================================================
+// 握手鉴权
+// ============================================================
+
+message HandshakeRequest {
+  string version = 1;
+  string token = 2;
+  string client_id = 3;
+  repeated string capabilities = 4;
+}
+
+message HandshakeResponse {
+  uint32 session_id = 1;
+  repeated string server_capabilities = 2;
+  string error = 3;  // 空字符串表示成功
+}
+
+// ============================================================
+// 代理注册/注销
+// ============================================================
+
+message NewProxyRequest {
+  string proxy_name = 1;
+  string proxy_type = 2;  // "tcp", "udp", "http", "stcp", "xtcp"
+  map<string, string> config = 3;
+}
+
+message NewProxyResponse {
+  bool success = 1;
+  uint32 remote_port = 2;
+  string custom_domain = 3;
+  string error = 4;
+}
+
+message CloseProxyRequest {
+  string proxy_name = 1;
+}
+
+message CloseProxyResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// ============================================================
+// 心跳保活
+// ============================================================
+
+message Heartbeat {
+  uint64 timestamp = 1;
+}
+
+message HeartbeatAck {
+  uint64 timestamp = 1;
+}
+
+// ============================================================
+// 代理类型特定消息
+// ============================================================
+
+message TcpProxyRequest {
+  uint64 connection_id = 1;
+  string target_proxy_name = 2;
+  string source_addr = 3;
+}
+
+message TcpProxyResponse {
+  uint64 connection_id = 1;
+  bool success = 2;
+}
+
+message UdpProxyRequest {
+  uint64 connection_id = 1;
+  string target_proxy_name = 2;
+  string source_addr = 3;
+}
+
+message UdpProxyResponse {
+  uint64 connection_id = 1;
+  bool success = 2;
+}
+
+message HttpProxyRequest {
+  uint64 connection_id = 1;
+  string target_proxy_name = 2;
+  string host = 3;
+  string path = 4;
+}
+
+message HttpProxyResponse {
+  uint64 connection_id = 1;
+  bool success = 2;
+}
+
+message StcpProxyRequest {
+  uint64 connection_id = 1;
+  string target_proxy_name = 2;
+  string secret_key = 3;
+}
+
+message StcpProxyResponse {
+  uint64 connection_id = 1;
+  bool success = 2;
+}
+
+message XtcpNatTypeRequest {
+  string target_proxy_name = 1;
+  string secret_key = 2;
+}
+
+message XtcpNatTypeResponse {
+  string nat_type = 1;
+  string external_addr = 2;
+}
+
+message XtcpBindRequest {
+  string target_proxy_name = 1;
+  string secret_key = 2;
+}
+
+message XtcpBindResponse {
+  bool success = 1;
+  string bind_addr = 2;
+  string error = 3;
+}

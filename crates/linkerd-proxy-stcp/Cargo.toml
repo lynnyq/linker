@@ -1,0 +1,17 @@
+[package]
+name = "linkerd-proxy-stcp"
+description = "Secret TCP proxy for linker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+linkerd-core = { path = "../linkerd-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }

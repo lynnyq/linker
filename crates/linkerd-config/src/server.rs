@@ -1,0 +1,93 @@
+use linkerd_core::{LinkerError, LinkerResult};
+use serde::Deserialize;
+
+/// 服务端配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default)]
+    pub common: Common,
+
+    #[serde(default)]
+    pub dashboard: DashboardConfig,
+
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Common {
+    #[serde(default = "default_bind_addr")]
+    pub bind_addr: String,
+    #[serde(default = "default_bind_port")]
+    pub bind_port: u16,
+    pub bind_udp_port: Option<u16>,
+    pub token: Option<String>,
+    #[serde(default)]
+    pub tls_only: bool,
+    pub cert_file: Option<String>,
+    pub key_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DashboardConfig {
+    #[serde(default = "default_dashboard_addr")]
+    pub addr: String,
+    #[serde(default = "default_dashboard_port")]
+    pub port: u16,
+    pub user: Option<String>,
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MetricsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_metrics_addr")]
+    pub addr: String,
+    #[serde(default = "default_metrics_port")]
+    pub port: u16,
+}
+
+fn default_bind_addr() -> String {
+    "0.0.0.0".into()
+}
+fn default_bind_port() -> u16 {
+    7000
+}
+fn default_dashboard_addr() -> String {
+    "127.0.0.1".into()
+}
+fn default_dashboard_port() -> u16 {
+    7002
+}
+fn default_metrics_addr() -> String {
+    "127.0.0.1".into()
+}
+fn default_metrics_port() -> u16 {
+    7003
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        MetricsConfig { enabled: true, addr: default_metrics_addr(), port: default_metrics_port() }
+    }
+}
+
+impl ServerConfig {
+    pub fn from_file(path: &str) -> LinkerResult<Self> {
+        let content =
+            std::fs::read_to_string(path).map_err(|e| LinkerError::Config(e.to_string()))?;
+        let content = crate::interpolate::interpolate(&content);
+        let cfg: ServerConfig =
+            toml::from_str(&content).map_err(|e| LinkerError::Config(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> LinkerResult<()> {
+        if self.common.bind_port == 0 {
+            return Err(LinkerError::Config("bind_port must not be 0".into()));
+        }
+        Ok(())
+    }
+}

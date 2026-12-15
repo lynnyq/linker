@@ -1,0 +1,26 @@
+# Linker Server 配置示例
+# 复制为 server.toml 后根据实际情况修改
+
+[common]
+bind_addr = "0.0.0.0"
+bind_port = 7000
+# bind_udp_port = 7001     # XTCP 需要 UDP 端口
+
+# 认证（可选）
+# token = "${LINKER_TOKEN}"
+
+# TLS（可选）
+# tls_only = false
+# cert_file = "/etc/linkerd/cert.pem"
+# key_file = "/etc/linkerd/key.pem"
+
+[dashboard]
+addr = "127.0.0.1"
+port = 7002
+# user = "admin"
+# password = "${DASHBOARD_PASS}"
+
+[metrics]
+enabled = true
+addr = "127.0.0.1"
+port = 7003

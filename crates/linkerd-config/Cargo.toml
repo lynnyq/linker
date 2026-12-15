@@ -1,0 +1,16 @@
+[package]
+name = "linkerd-config"
+description = "TOML configuration parsing with env var interpolation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+toml = { workspace = true }
+serde = { workspace = true }
+dotenvy = { workspace = true }
+linkerd-core = { path = "../linkerd-core" }
