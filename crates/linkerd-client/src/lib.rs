@@ -325,7 +325,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let yamux = YamuxServerConnection::new(stream);
-            linkerd_server::handle_session(yamux, token.as_deref(), None, None, None).await
+            linkerd_server::handle_session(yamux, token.as_deref(), None, None, None, None).await
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();

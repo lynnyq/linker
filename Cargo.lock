@@ -940,7 +940,9 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "prost",
+ "serde",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -951,6 +953,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "linkerd-core",
  "serde",
  "serde_json",
  "tokio",

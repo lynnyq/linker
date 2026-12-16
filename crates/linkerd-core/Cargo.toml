@@ -17,3 +17,5 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 anyhow = { workspace = true }
 prost = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }

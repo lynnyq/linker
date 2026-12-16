@@ -26,6 +26,9 @@ impl TcpProxyConfig {
 }
 
 /// 双向数据转发：a ↔ b，返回 (a→b bytes, b→a bytes)
+///
+/// 自动打点 Prometheus metrics:
+///   - linkerd_relay_bytes_total{a_to_b, b_to_a}
 pub async fn relay<A, B>(mut a: A, mut b: B) -> LinkerResult<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -39,8 +42,14 @@ where
         tokio::io::copy(&mut b_read, &mut a_write),
     );
 
+    let ab = ab?;
+    let ba = ba?;
+
+    // Prometheus metrics 打点
+    metrics::counter!(linkerd_core::metrics::names::REPLAY_BYTES_TOTAL).increment(ab + ba);
+
     let _ = a_write.shutdown().await;
     let _ = b_write.shutdown().await;
 
-    Ok((ab?, ba?))
+    Ok((ab, ba))
 }

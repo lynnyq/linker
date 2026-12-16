@@ -4,16 +4,18 @@
 //! - [`LinkerError`] / [`LinkerResult`] 错误类型
 //! - 日志初始化 [`init_logging`]
 //! - Metrics 初始化 [`init_metrics`]
-//! - [`ProxyConfig`] 代理配置公共结构体
+//! - Dashboard 全局状态 [`DashboardState`]
 
 pub mod config;
 pub mod error;
 pub mod logging;
 pub mod metrics;
+pub mod state;
 
 pub use error::{LinkerError, LinkerResult};
 pub use logging::init_logging;
 pub use metrics::init_metrics;
+pub use state::{ClientInfo, DashboardState, ProxyInfo};
 
 /// 代理类型标识
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

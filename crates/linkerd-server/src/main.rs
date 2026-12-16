@@ -1,6 +1,8 @@
 //! linkerd-server — 服务端主程序
 //!
 //! frps 替代品，监听端口接受 client 连接，管理代理注册和转发。
+//!
+//! Dashboard + Metrics 可选（通过 feature 控制）。
 
 use clap::Parser;
 use tracing::info;
@@ -10,7 +12,7 @@ use tracing::info;
 #[command(
     name = "linkerd-server",
     version,
-    about = "Linker server (frps replacement) — 接受 client 连接，管理代理转发",
+    about = "Linker server (frps replacement)",
     long_about = None
 )]
 struct Cli {
@@ -39,8 +41,8 @@ bind_addr = "0.0.0.0"
 bind_port = 7000
 # 鉴权 token，client 必须提供相同 token 才能握手
 token = "your-secret-token-here"
-# 开启 TLS 则强制 client 用 TLS 连接 (需配 cert_file + key_file)
-tls_only = false
+# 开启 TLS 则强制 client 用 TLS 连接
+# tls_only = false
 # cert_file = "cert.pem"
 # key_file = "key.pem"
 
@@ -48,8 +50,9 @@ tls_only = false
 # Web Dashboard (可选)
 addr = "127.0.0.1"
 port = 7002
+# user/password 可选 Basic Auth
 # user = "admin"
-# password = "admin"
+# password = "admin123"
 
 [metrics]
 # Prometheus metrics (默认开启)
@@ -65,7 +68,6 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    // ---- 生成示例配置 ----
     if cli.gen_config {
         println!("{}", example_config());
         return Ok(());
@@ -80,17 +82,35 @@ async fn main() -> anyhow::Result<()> {
         "configuration loaded"
     );
 
-    // ---- dry-run: 验证通过就退出 ----
     if cli.dry_run {
         info!("✅ config validated successfully (dry-run mode)");
         return Ok(());
     }
 
+    // ---- Metrics ----
     if cfg.metrics.enabled {
         linkerd_core::init_metrics(&cfg.metrics.addr, cfg.metrics.port)?;
+        info!(port = cfg.metrics.port, "metrics exporter started");
     }
 
-    let server = linkerd_server::Server::new(cfg);
+    // ---- Dashboard ----
+    let server = linkerd_server::Server::new(cfg.clone());
+    let dashboard_state = server.dashboard_state();
+
+    #[cfg(feature = "dashboard")]
+    {
+        let cfg = cfg.clone();
+        let state = dashboard_state.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                linkerd_dashboard::serve(&cfg.dashboard.addr, cfg.dashboard.port, state).await
+            {
+                tracing::error!("dashboard error: {e}");
+            }
+        });
+    }
+
+    // ---- Server main loop ----
     tokio::select! {
         res = server.run() => {
             if let Err(e) = res {
@@ -98,9 +118,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         _ = tokio::signal::ctrl_c() => {
-            info!("shutting down");
+            info!("shutting down (Ctrl+C)");
         }
     }
 
+    info!("bye");
     Ok(())
 }

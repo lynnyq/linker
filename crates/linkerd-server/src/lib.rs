@@ -16,7 +16,7 @@ use tokio::sync::{RwLock, mpsc};
 use tracing::{error, info, warn};
 
 use linkerd_config::server::ServerConfig;
-use linkerd_core::{LinkerError, LinkerResult};
+use linkerd_core::{DashboardState, LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
 use linkerd_protocol::{
@@ -62,11 +62,14 @@ pub struct UdpProxyEntry {
 /// 全局 UDP proxy registry: key = "session_id:proxy_name" → entry
 pub type UdpProxyRegistry = Arc<RwLock<HashMap<String, UdpProxyEntry>>>;
 
+// ---- Server ----
+
 pub struct Server {
     config: ServerConfig,
     http_routes: HttpRouteTableV2,
     stcp_registry: StcpRegistry,
     udp_registry: UdpProxyRegistry,
+    dashboard: DashboardState,
 }
 
 impl Server {
@@ -76,7 +79,12 @@ impl Server {
             http_routes: HttpRouteTableV2::new(),
             stcp_registry: Arc::new(RwLock::new(HashMap::new())),
             udp_registry: Arc::new(RwLock::new(HashMap::new())),
+            dashboard: DashboardState::new(),
         }
+    }
+
+    pub fn dashboard_state(&self) -> DashboardState {
+        self.dashboard.clone()
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
@@ -88,6 +96,7 @@ impl Server {
         let http_routes = self.http_routes.clone();
         let stcp_registry = self.stcp_registry.clone();
         let udp_registry = self.udp_registry.clone();
+        let dashboard = self.dashboard.clone();
 
         loop {
             let (stream, peer) = listener.accept().await?;
@@ -97,6 +106,7 @@ impl Server {
             let http_routes = http_routes.clone();
             let stcp_registry = stcp_registry.clone();
             let udp_registry = udp_registry.clone();
+            let dashboard = dashboard.clone();
             tokio::spawn(async move {
                 let yamux = YamuxServerConnection::new(stream);
                 if let Err(e) = handle_session(
@@ -105,6 +115,7 @@ impl Server {
                     Some(http_routes),
                     Some(stcp_registry),
                     Some(udp_registry),
+                    Some(dashboard),
                 )
                 .await
                 {
@@ -124,6 +135,7 @@ pub async fn handle_session(
     http_routes: Option<HttpRouteTableV2>,
     stcp_registry: Option<StcpRegistry>,
     udp_registry: Option<UdpProxyRegistry>,
+    dashboard: Option<DashboardState>,
 ) -> LinkerResult<()> {
     // 控制流 = client 开的第一个 inbound stream
     let control_stream = yamux.accept_stream().await?;
@@ -134,11 +146,16 @@ pub async fn handle_session(
     info!(client_id = %hs_req.client_id, version = %hs_req.version, "handshake received");
 
     let resp = match (token, hs_req.token.as_str()) {
-        (Some(expected), provided) if expected != provided => HandshakeResponse {
-            session_id: 0,
-            server_capabilities: vec![],
-            error: "invalid token".into(),
-        },
+        (Some(expected), provided) if expected != provided => {
+            if let Some(d) = &dashboard {
+                d.inc_handshake_error();
+            }
+            HandshakeResponse {
+                session_id: 0,
+                server_capabilities: vec![],
+                error: "invalid token".into(),
+            }
+        }
         _ => {
             let sid = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
             HandshakeResponse {
@@ -163,6 +180,13 @@ pub async fn handle_session(
     let session_id = resp.session_id;
     let client_id = hs_req.client_id.clone();
     info!(session_id, "handshake ok");
+
+    // Dashboard: 登记 client
+    if let Some(d) = &dashboard {
+        d.register_client(session_id, &client_id).await;
+        metrics::gauge!(linkerd_core::metrics::names::SERVER_CLIENTS_CONNECTED)
+            .set(d.active_connections.load(Ordering::Relaxed) as f64);
+    }
 
     // ---- 主循环 ----
     let open_tx = yamux.open_tx();
@@ -214,6 +238,18 @@ pub async fn handle_session(
                 .await
                 {
                     Ok((success, port, domain, error)) => {
+                        // Dashboard: 登记 proxy
+                        if success {
+                            if let Some(d) = &dashboard {
+                                d.register_proxy(
+                                    &req.proxy_name,
+                                    &req.proxy_type,
+                                    session_id,
+                                    port,
+                                )
+                                .await;
+                            }
+                        }
                         let resp = Message {
                             session_id,
                             payload: Some(Payload::NewProxyResp(NewProxyResponse {
@@ -284,6 +320,13 @@ pub async fn handle_session(
     }
     if let Some(reg) = udp_registry.clone() {
         reg.write().await.retain(|k, _| !k.starts_with(&format!("{}:", session_id)));
+    }
+
+    // Dashboard: 注销 client
+    if let Some(d) = &dashboard {
+        d.unregister_client(session_id).await;
+        metrics::gauge!(linkerd_core::metrics::names::SERVER_CLIENTS_CONNECTED)
+            .set(d.active_connections.load(Ordering::Relaxed) as f64);
     }
 
     yamux.close().await;
@@ -735,7 +778,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let yamux = YamuxServerConnection::new(stream);
-            handle_session(yamux, token.as_deref(), None, None, None).await
+            handle_session(yamux, token.as_deref(), None, None, None, None).await
         });
 
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
