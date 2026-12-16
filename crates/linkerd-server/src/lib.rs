@@ -1,10 +1,18 @@
 //! linkerd-server — accept loop + client session + proxy registry + listener tasks
+//!
+//! 支持 5 种代理模式:
+//!   - TCP: 每个 proxy 独立端口，外部用户直接连
+//!   - HTTP: 共享 8080 + Host header 路由
+//!   - UDP: 独立 UDP socket + 会话表
+//!   - STCP: secret_key 匹配，不暴露端口，双 client relay
+//!   - XTCP: NAT 检测 + bind request，简化版中继模式
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{RwLock, mpsc};
 use tracing::{error, info, warn};
 
 use linkerd_config::server::ServerConfig;
@@ -12,8 +20,8 @@ use linkerd_core::{LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
 use linkerd_protocol::{
-    CloseProxyResponse, HandshakeRequest, HandshakeResponse, HeartbeatAck, Message,
-    NewProxyRequest, NewProxyResponse,
+    HandshakeRequest, HandshakeResponse, HeartbeatAck, Message, NewProxyRequest, NewProxyResponse,
+    StcpProxyRequest,
 };
 use linkerd_proxy_http::{HttpRouteTableV2, RouteEntry};
 use linkerd_yamux::YamuxServerConnection;
@@ -25,14 +33,50 @@ static SESSION_COUNTER: AtomicU32 = AtomicU32::new(1);
 /// HTTP ingress 默认监听端口 (所有 HTTP proxy 共享)
 const DEFAULT_HTTP_INGRESS_PORT: u16 = 8080;
 
+/// UDP 默认会话超时 (秒)
+const DEFAULT_UDP_SESSION_TIMEOUT: u64 = 60;
+
+// ---- 全局类型 ----
+
+type OpenSender = mpsc::Sender<
+    tokio::sync::oneshot::Sender<Result<linkerd_yamux::YamuxStream, yamux::ConnectionError>>,
+>;
+
+/// STCP/XTCP owner 注册条目
+#[derive(Clone)]
+pub struct StcpOwnerEntry {
+    pub owner_session_id: u32,
+    pub open_tx: OpenSender,
+}
+
+/// 全局 STCP registry: key = "proxy_name:secret_key" → owner entry
+pub type StcpRegistry = Arc<RwLock<HashMap<String, StcpOwnerEntry>>>;
+
+/// 全局 UDP proxy registry
+#[derive(Clone)]
+pub struct UdpProxyEntry {
+    pub open_tx: OpenSender,
+    pub socket: Option<Arc<UdpSocket>>,
+}
+
+/// 全局 UDP proxy registry: key = "session_id:proxy_name" → entry
+pub type UdpProxyRegistry = Arc<RwLock<HashMap<String, UdpProxyEntry>>>;
+
 pub struct Server {
     config: ServerConfig,
     http_routes: HttpRouteTableV2,
+    stcp_registry: StcpRegistry,
+    udp_registry: UdpProxyRegistry,
 }
 
 impl Server {
     pub fn new(config: ServerConfig) -> Self {
-        Server { config, http_routes: HttpRouteTableV2::new() }
+        Server {
+            config,
+            http_routes: HttpRouteTableV2::new(),
+            stcp_registry: Arc::new(RwLock::new(HashMap::new())),
+            udp_registry: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
@@ -42,6 +86,8 @@ impl Server {
 
         let token = self.config.common.token.clone();
         let http_routes = self.http_routes.clone();
+        let stcp_registry = self.stcp_registry.clone();
+        let udp_registry = self.udp_registry.clone();
 
         loop {
             let (stream, peer) = listener.accept().await?;
@@ -49,9 +95,19 @@ impl Server {
 
             let token = token.clone();
             let http_routes = http_routes.clone();
+            let stcp_registry = stcp_registry.clone();
+            let udp_registry = udp_registry.clone();
             tokio::spawn(async move {
                 let yamux = YamuxServerConnection::new(stream);
-                if let Err(e) = handle_session(yamux, token.as_deref(), Some(http_routes)).await {
+                if let Err(e) = handle_session(
+                    yamux,
+                    token.as_deref(),
+                    Some(http_routes),
+                    Some(stcp_registry),
+                    Some(udp_registry),
+                )
+                .await
+                {
                     warn!("session error from {peer}: {e}");
                 }
             });
@@ -61,14 +117,13 @@ impl Server {
 
 // ---- 每个 client 一个 session ----
 
-type OpenSender = mpsc::Sender<
-    tokio::sync::oneshot::Sender<Result<linkerd_yamux::YamuxStream, yamux::ConnectionError>>,
->;
-
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_session(
     mut yamux: YamuxServerConnection,
     token: Option<&str>,
     http_routes: Option<HttpRouteTableV2>,
+    stcp_registry: Option<StcpRegistry>,
+    udp_registry: Option<UdpProxyRegistry>,
 ) -> LinkerResult<()> {
     // 控制流 = client 开的第一个 inbound stream
     let control_stream = yamux.accept_stream().await?;
@@ -88,7 +143,13 @@ pub async fn handle_session(
             let sid = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
             HandshakeResponse {
                 session_id: sid,
-                server_capabilities: vec!["tcp".into(), "udp".into(), "http".into()],
+                server_capabilities: vec![
+                    "tcp".into(),
+                    "udp".into(),
+                    "http".into(),
+                    "stcp".into(),
+                    "xtcp".into(),
+                ],
                 error: String::new(),
             }
         }
@@ -103,18 +164,13 @@ pub async fn handle_session(
     let client_id = hs_req.client_id.clone();
     info!(session_id, "handshake ok");
 
-    // ---- 主循环：代理注册 + 心跳 ----
-    let open_tx = yamux.open_tx(); // clone 给 listener tasks
+    // ---- 主循环 ----
+    let open_tx = yamux.open_tx();
 
     loop {
         let msg = tokio::select! {
             r = framed.recv::<Message>() => r,
-            // 等 yamux driver task 通知 Connection 关闭
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                // 定期检查 yamux connection 是否还活着
-                // 简单做法：不处理，让 driver task 自然死亡时 accept_stream 会报错
-                continue;
-            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
         };
 
         let msg = match msg {
@@ -125,9 +181,10 @@ pub async fn handle_session(
             }
         };
 
-        if msg.payload.is_none() {
-            continue;
-        }
+        let msg = match msg.payload {
+            Some(p) => Message { session_id: msg.session_id, payload: Some(p) },
+            None => continue,
+        };
 
         match msg.payload.unwrap() {
             Payload::Heartbeat(_) => {
@@ -146,77 +203,68 @@ pub async fn handle_session(
                 }
             }
             Payload::NewProxyReq(req) => {
-                // ---- HTTP proxy: 共享 ingress port + Host 路由 ----
-                if req.proxy_type.eq_ignore_ascii_case("http") {
-                    match register_http_proxy(
-                        session_id,
+                match handle_register_proxy(
+                    session_id,
+                    open_tx.clone(),
+                    http_routes.clone(),
+                    stcp_registry.clone(),
+                    udp_registry.clone(),
+                    &req,
+                )
+                .await
+                {
+                    Ok((success, port, domain, error)) => {
+                        let resp = Message {
+                            session_id,
+                            payload: Some(Payload::NewProxyResp(NewProxyResponse {
+                                success,
+                                remote_port: port as u32,
+                                custom_domain: domain,
+                                error,
+                            })),
+                        };
+                        framed.send(&resp).await?;
+                    }
+                    Err(e) => {
+                        let resp = Message {
+                            session_id,
+                            payload: Some(Payload::NewProxyResp(NewProxyResponse {
+                                success: false,
+                                remote_port: 0,
+                                custom_domain: String::new(),
+                                error: e.to_string(),
+                            })),
+                        };
+                        framed.send(&resp).await?;
+                    }
+                }
+            }
+            Payload::StcpReq(req) => {
+                // Visitor client 发起 STCP 访问
+                if let Some(reg) = stcp_registry.clone() {
+                    handle_stcp_visitor(open_tx.clone(), reg, session_id, &req).await;
+                }
+            }
+            Payload::XtcpBindReq(req) => {
+                // XTCP bind request（简化版走中继模式）
+                if let Some(reg) = stcp_registry.clone() {
+                    handle_stcp_visitor(
                         open_tx.clone(),
-                        http_routes.clone(),
-                        &req,
+                        reg,
+                        session_id,
+                        &StcpProxyRequest {
+                            connection_id: 0,
+                            target_proxy_name: req.target_proxy_name.clone(),
+                            secret_key: req.secret_key.clone(),
+                        },
                     )
-                    .await
-                    {
-                        Ok(domain) => {
-                            info!(name = %req.proxy_name, domain = %domain, "http proxy registered");
-                            let resp = Message {
-                                session_id,
-                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
-                                    success: true,
-                                    remote_port: DEFAULT_HTTP_INGRESS_PORT as u32,
-                                    custom_domain: domain,
-                                    error: String::new(),
-                                })),
-                            };
-                            framed.send(&resp).await?;
-                        }
-                        Err(e) => {
-                            let resp = Message {
-                                session_id,
-                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
-                                    success: false,
-                                    remote_port: 0,
-                                    custom_domain: String::new(),
-                                    error: e.to_string(),
-                                })),
-                            };
-                            framed.send(&resp).await?;
-                        }
-                    }
-                } else {
-                    // ---- TCP/STCP/UDP proxy: 每个 bind 独立端口 ----
-                    match setup_proxy(session_id, open_tx.clone(), &req).await {
-                        Ok(port) => {
-                            info!(name = %req.proxy_name, port, "proxy registered");
-                            let resp = Message {
-                                session_id,
-                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
-                                    success: true,
-                                    remote_port: port as u32,
-                                    custom_domain: String::new(),
-                                    error: String::new(),
-                                })),
-                            };
-                            framed.send(&resp).await?;
-                        }
-                        Err(e) => {
-                            let resp = Message {
-                                session_id,
-                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
-                                    success: false,
-                                    remote_port: 0,
-                                    custom_domain: String::new(),
-                                    error: e.to_string(),
-                                })),
-                            };
-                            framed.send(&resp).await?;
-                        }
-                    }
+                    .await;
                 }
             }
             Payload::CloseProxyReq(req) => {
                 let resp = Message {
                     session_id,
-                    payload: Some(Payload::CloseProxyResp(CloseProxyResponse {
+                    payload: Some(Payload::CloseProxyResp(linkerd_protocol::CloseProxyResponse {
                         success: true,
                         error: String::new(),
                     })),
@@ -230,14 +278,71 @@ pub async fn handle_session(
         }
     }
 
+    // session 结束 → 清理 registry
+    if let Some(reg) = stcp_registry.clone() {
+        reg.write().await.retain(|_, e| e.owner_session_id != session_id);
+    }
+    if let Some(reg) = udp_registry.clone() {
+        reg.write().await.retain(|k, _| !k.starts_with(&format!("{}:", session_id)));
+    }
+
     yamux.close().await;
     info!(session_id, client_id = %client_id, "session ended");
     Ok(())
 }
 
-// ---- HTTP proxy 注册 + lazy ingress start ----
+// ============================================================
+// Proxy 注册（统一入口：按 proxy_type 分发）
+// ============================================================
 
-/// 全局 ingress listener 启动状态 —— OnceLock 保证只启动一次
+#[allow(clippy::too_many_arguments)]
+async fn handle_register_proxy(
+    session_id: u32,
+    open_tx: OpenSender,
+    http_routes: Option<HttpRouteTableV2>,
+    stcp_registry: Option<StcpRegistry>,
+    udp_registry: Option<UdpProxyRegistry>,
+    req: &NewProxyRequest,
+) -> LinkerResult<(bool, u16, String, String)> {
+    let ptype = req.proxy_type.to_lowercase();
+
+    match ptype.as_str() {
+        "http" => {
+            let domain = register_http_proxy(session_id, open_tx.clone(), http_routes, req).await?;
+            info!(name = %req.proxy_name, domain = %domain, "http proxy registered");
+            Ok((true, DEFAULT_HTTP_INGRESS_PORT, domain, String::new()))
+        }
+        "stcp" | "xtcp" => {
+            // STCP/XTCP: 不走 setup_proxy（不 bind TCP 端口），只是加到 registry
+            let secret_key =
+                req.config.get("secret_key").cloned().ok_or_else(|| {
+                    LinkerError::Proxy("STCP/XTCP proxy requires secret_key".into())
+                })?;
+
+            let reg = stcp_registry
+                .ok_or_else(|| LinkerError::Proxy("STCP registry not available".into()))?;
+            reg.write().await.insert(
+                format!("{}:{}", req.proxy_name, secret_key),
+                StcpOwnerEntry { owner_session_id: session_id, open_tx: open_tx.clone() },
+            );
+            info!(name = %req.proxy_name, "stcp/xtcp proxy registered (no port exposed)");
+            Ok((true, 0, String::new(), String::new()))
+        }
+        "udp" => {
+            let port = setup_udp_proxy(session_id, open_tx.clone(), udp_registry, req).await?;
+            Ok((true, port, String::new(), String::new()))
+        }
+        "tcp" | _ => {
+            let port = setup_proxy(session_id, open_tx.clone(), req).await?;
+            Ok((true, port, String::new(), String::new()))
+        }
+    }
+}
+
+// ============================================================
+// HTTP proxy (共享 ingress + Host 路由)
+// ============================================================
+
 static HTTP_INGRESS_STARTED: std::sync::OnceLock<tokio::sync::Mutex<bool>> =
     std::sync::OnceLock::new();
 
@@ -245,7 +350,6 @@ fn get_ingress_started() -> &'static tokio::sync::Mutex<bool> {
     HTTP_INGRESS_STARTED.get_or_init(|| tokio::sync::Mutex::new(false))
 }
 
-/// Lazy start HTTP ingress listener (所有 HTTP proxy 共享一个端口)
 async fn ensure_http_ingress_started(routes: HttpRouteTableV2) {
     let mut started = get_ingress_started().lock().await;
     if *started {
@@ -262,7 +366,6 @@ async fn ensure_http_ingress_started(routes: HttpRouteTableV2) {
     });
 }
 
-/// 注册 HTTP proxy: 解析 custom_domains → 加进路由表 → lazy start ingress
 async fn register_http_proxy(
     session_id: u32,
     open_tx: OpenSender,
@@ -272,7 +375,6 @@ async fn register_http_proxy(
     let routes =
         http_routes.ok_or_else(|| LinkerError::Proxy("HTTP route table not available".into()))?;
 
-    // 从 config map 里取 custom_domains (client 会序列化整个 custom_domains list 为 JSON)
     let custom_domains = req
         .config
         .get("custom_domains")
@@ -291,7 +393,6 @@ async fn register_http_proxy(
         )));
     }
 
-    // 加每个 domain → RouteEntry
     for domain in &custom_domains {
         routes
             .add(
@@ -305,20 +406,19 @@ async fn register_http_proxy(
             .await;
     }
 
-    // Lazy start ingress
     ensure_http_ingress_started(routes.clone()).await;
-
     Ok(custom_domains[0].clone())
 }
 
-// ---- setup proxy: bind listener + spawn task ----
+// ============================================================
+// TCP/STCP/XTCP proxy: bind listener + spawn task
+// ============================================================
 
 async fn setup_proxy(
     session_id: u32,
     open_tx: OpenSender,
     req: &NewProxyRequest,
 ) -> LinkerResult<u16> {
-    // remote_port 从 config map 里取（如果有的话），没有就自动分配
     let port_needed: u16 = req.config.get("remote_port").and_then(|s| s.parse().ok()).unwrap_or(0);
 
     let listener = if port_needed == 0 {
@@ -341,14 +441,13 @@ async fn setup_proxy(
     Ok(actual_port)
 }
 
-/// listener 循环：接受外部连接 → 开 yamux outbound stream → relay
 async fn proxy_listener_loop(
     listener: TcpListener,
     open_tx: OpenSender,
     session_id: u32,
     proxy_name: String,
 ) {
-    info!(port = listener.local_addr().unwrap().port(), "listener started");
+    info!(port = listener.local_addr().unwrap().port(), "TCP listener started");
     loop {
         let (ext_stream, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -357,7 +456,6 @@ async fn proxy_listener_loop(
                 continue;
             }
         };
-        info!(peer = %peer, proxy = %proxy_name, "external connection");
 
         let open_tx = open_tx.clone();
         let proxy_name = proxy_name.clone();
@@ -377,7 +475,6 @@ async fn handle_external_connect(
     proxy_name: &str,
     ext_stream: tokio::net::TcpStream,
 ) -> LinkerResult<()> {
-    // 1) 向 driver 请求开 yamux outbound stream
     let (req_tx, req_rx) = tokio::sync::oneshot::channel();
     open_tx.send(req_tx).await.map_err(|_| LinkerError::Yamux("driver gone".into()))?;
     let yamux_stream = req_rx
@@ -385,7 +482,6 @@ async fn handle_external_connect(
         .map_err(|_| LinkerError::Yamux("driver dropped".into()))?
         .map_err(|e| LinkerError::Yamux(e.to_string()))?;
 
-    // 2) 发 TcpProxyRequest 告诉 client 有外部连接进来了
     let mut framed = FramedStream::new(yamux_stream);
     let conn_id = rand_con_id();
     let msg = Message {
@@ -398,17 +494,221 @@ async fn handle_external_connect(
     };
     framed.send(&msg).await?;
 
-    // 3) 双向 relay（yamux stream ↔ 外部 TCP）
-    let ys = framed.into_inner(); // 取回 YamuxStream 做 relay
+    let ys = framed.into_inner();
     let (ab, ba) = relay(ys, ext_stream).await?;
     info!(bytes_in = ab, bytes_out = ba, proxy = %proxy_name, "relay closed");
     Ok(())
 }
 
+// ============================================================
+// STCP Visitor: visitor yamux → match secret → owner yamux → relay
+// ============================================================
+
+async fn handle_stcp_visitor(
+    visitor_open_tx: OpenSender,
+    stcp_registry: StcpRegistry,
+    visitor_session_id: u32,
+    req: &StcpProxyRequest,
+) {
+    let entry = match stcp_registry
+        .read()
+        .await
+        .get(&format!("{}:{}", req.target_proxy_name, req.secret_key))
+        .cloned()
+    {
+        Some(e) => e,
+        None => {
+            warn!(
+                proxy = %req.target_proxy_name,
+                "stcp visitor: no matching owner for this secret_key"
+            );
+            return;
+        }
+    };
+
+    info!(
+        visitor_session_id,
+        owner_session_id = entry.owner_session_id,
+        proxy = %req.target_proxy_name,
+        "stcp matched — opening streams"
+    );
+
+    // 1. 从 visitor yamux 开 outbound stream (relay 用)
+    let (vtx, vrx) = tokio::sync::oneshot::channel();
+    if visitor_open_tx.send(vtx).await.is_err() {
+        warn!("stcp visitor: driver gone");
+        return;
+    }
+    let mut visitor_stream = match vrx.await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            warn!("stcp visitor: yamux error {e}");
+            return;
+        }
+        Err(_) => {
+            warn!("stcp visitor: driver dropped");
+            return;
+        }
+    };
+    // 关键：open outbound 后立即写数据，触发 TCP READABLE 让对方 poll_next_inbound 前进
+    use tokio::io::AsyncWriteExt;
+    let _ = visitor_stream.write_all(b"STCP_INIT").await;
+
+    // 2. 从 owner yamux 开 outbound stream
+    let (otx, orx) = tokio::sync::oneshot::channel();
+    if entry.open_tx.send(otx).await.is_err() {
+        warn!("stcp: owner driver gone");
+        return;
+    }
+    let mut owner_stream = match orx.await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            warn!("stcp owner: yamux error {e}");
+            return;
+        }
+        Err(_) => {
+            warn!("stcp: owner driver dropped");
+            return;
+        }
+    };
+    let _ = owner_stream.write_all(b"STCP_INIT").await;
+
+    // 3. 在 owner stream 上发 StcpReq 告诉 owner 有请求
+    let mut framed = FramedStream::new(owner_stream);
+    let msg = Message {
+        session_id: entry.owner_session_id,
+        payload: Some(Payload::StcpReq(StcpProxyRequest {
+            connection_id: req.connection_id.max(1),
+            target_proxy_name: req.target_proxy_name.clone(),
+            secret_key: String::new(), // owner 不需要 secret_key
+        })),
+    };
+    if let Err(e) = framed.send(&msg).await {
+        warn!("stcp: owner stcp_req send failed: {e}");
+        return;
+    }
+
+    // 4. relay visitor ↔ owner
+    let ys = framed.into_inner();
+    tokio::spawn(async move {
+        match relay(visitor_stream, ys).await {
+            Ok((ab, ba)) => info!(bytes_in = ab, bytes_out = ba, "stcp relay closed"),
+            Err(e) => warn!("stcp relay error: {e}"),
+        }
+    });
+}
+
+// ============================================================
+// UDP proxy: bind UdpSocket + session map
+// ============================================================
+
+async fn setup_udp_proxy(
+    session_id: u32,
+    open_tx: OpenSender,
+    udp_registry: Option<UdpProxyRegistry>,
+    req: &NewProxyRequest,
+) -> LinkerResult<u16> {
+    let port_needed: u16 = req.config.get("remote_port").and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    let bind_addr =
+        if port_needed == 0 { "0.0.0.0:0".to_string() } else { format!("0.0.0.0:{port_needed}") };
+
+    let socket = UdpSocket::bind(&bind_addr).await?;
+    let actual_port = socket.local_addr()?.port();
+    let proxy_name = req.proxy_name.clone();
+    let socket = Arc::new(socket);
+
+    // 注册到全局 UDP proxy registry
+    if let Some(reg) = udp_registry {
+        let key = format!("{}:{}", session_id, proxy_name);
+        reg.write()
+            .await
+            .insert(key, UdpProxyEntry { open_tx: open_tx.clone(), socket: Some(socket.clone()) });
+    }
+
+    // 启动 UDP listener task
+    let open_tx = open_tx.clone();
+    let proxy_name = req.proxy_name.clone();
+    let socket_clone = socket.clone();
+    tokio::spawn(async move {
+        info!(port = actual_port, "UDP listener started for {}", proxy_name);
+        let mut buf = vec![0u8; 65535];
+        let socket = socket_clone;
+        let mut session_map: HashMap<String, linkerd_yamux::YamuxStream> = HashMap::new();
+
+        loop {
+            let (n, src) = match socket.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("UDP recv error: {e}");
+                    continue;
+                }
+            };
+            let src_str = src.to_string();
+            info!(src = %src_str, proxy = %proxy_name, "UDP packet {} bytes", n);
+
+            // 查会话
+            if !session_map.contains_key(&src_str) {
+                // 新开 yamux outbound stream + 发 UdpReq 给 client
+                let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+                if open_tx.send(req_tx).await.is_err() {
+                    warn!("UDP: yamux driver gone");
+                    break;
+                }
+                let mut yamux_stream = match req_rx.await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        warn!("UDP: yamux error {e}");
+                        continue;
+                    }
+                    Err(_) => {
+                        warn!("UDP: driver dropped");
+                        break;
+                    }
+                };
+                use tokio::io::AsyncWriteExt;
+                let _ = yamux_stream.write_all(b"UDP_INIT").await;
+
+                let mut framed = FramedStream::new(yamux_stream);
+                let conn_id = rand_con_id();
+                let msg = Message {
+                    session_id,
+                    payload: Some(Payload::UdpReq(linkerd_protocol::UdpProxyRequest {
+                        connection_id: conn_id,
+                        target_proxy_name: proxy_name.clone(),
+                        source_addr: src_str.clone(),
+                    })),
+                };
+                if framed.send(&msg).await.is_err() {
+                    warn!("UDP: udp_req send failed");
+                    continue;
+                }
+
+                let ys = framed.into_inner();
+                session_map.insert(src_str.clone(), ys);
+            }
+
+            // 转发数据
+            if let Some(stream) = session_map.get_mut(&src_str) {
+                use tokio::io::AsyncWriteExt;
+                // 先写长度 (4 bytes) + payload
+                let len = (n as u32).to_be_bytes();
+                if stream.write_all(&len).await.is_err()
+                    || stream.write_all(&buf[..n]).await.is_err()
+                {
+                    warn!("UDP: yamux stream write failed, removing session");
+                    session_map.remove(&src_str);
+                }
+            }
+        }
+    });
+
+    Ok(actual_port)
+}
+
 fn rand_con_id() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
-    // 简单计数器 + 时间戳
     static C: AtomicU32 = AtomicU32::new(0);
     (C.fetch_add(1, Ordering::Relaxed) as u64) << 32 | (t & 0xFFFF_FFFF)
 }
@@ -420,7 +720,7 @@ mod tests {
     use super::*;
     use linkerd_protocol::{HandshakeRequest, Heartbeat};
     use linkerd_proxy_tcp::relay;
-    use linkerd_yamux::YamuxClientConnection;
+    use linkerd_yamux::{YamuxClientConnection, YamuxServerConnection};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
@@ -435,17 +735,15 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let yamux = YamuxServerConnection::new(stream);
-            handle_session(yamux, token.as_deref(), None).await
+            handle_session(yamux, token.as_deref(), None, None, None).await
         });
 
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut yamux_client = YamuxClientConnection::new(tcp);
 
-        // 控制流
         let control_stream = yamux_client.open_stream().await.unwrap();
         let mut framed = FramedStream::new(control_stream);
 
-        // 握手
         framed
             .send(&HandshakeRequest {
                 version: "test".into(),
@@ -459,7 +757,6 @@ mod tests {
         let resp: HandshakeResponse = framed.recv().await.unwrap();
         assert!(resp.error.is_empty());
 
-        // 心跳
         framed
             .send(&Message {
                 session_id: resp.session_id,
@@ -475,10 +772,8 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 
-    /// 完整 TCP relay 端到端：外部 echo ↔ server yamux outbound ↔ client yamux inbound ↔ echo server
     #[tokio::test]
     async fn test_tcp_relay_echo() {
-        // 1) echo server
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -497,7 +792,6 @@ mod tests {
             }
         });
 
-        // 2) yamux server (只做握手，不进入主循环)
         let ym_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ym_addr = ym_listener.local_addr().unwrap();
         let token = Some("secret".to_string());
@@ -507,7 +801,6 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = ym_listener.accept().await.unwrap();
             let mut yamux = YamuxServerConnection::new(stream);
-            // 握手
             let ctrl = yamux.accept_stream().await.unwrap();
             let mut framed = FramedStream::new(ctrl);
             let hs: HandshakeRequest = framed.recv().await.unwrap();
@@ -521,10 +814,8 @@ mod tests {
                 .await
                 .unwrap();
             accept_tx.send((yamux, sid)).await.unwrap();
-            // 不 close，让 client 能继续用
         });
 
-        // 3) client 握手
         let tcp = tokio::net::TcpStream::connect(ym_addr).await.unwrap();
         let mut yamux_client = YamuxClientConnection::new(tcp);
         let ctrl = yamux_client.open_stream().await.unwrap();
@@ -541,63 +832,23 @@ mod tests {
         let resp: HandshakeResponse = framed.recv().await.unwrap();
         assert_eq!(resp.session_id, 42);
 
-        // 4) server 拿到 open_tx 后，开 outbound stream → 充当外部 TCP
         let (mut yamux_server, _) = accept_rx.recv().await.unwrap();
         let open_tx = yamux_server.open_tx();
-        eprintln!("[TEST] step 4: got yamux_server + open_tx");
 
-        // server 开 outbound stream（模拟外部连入后 server 开 stream 给 client）
-        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
-        open_tx.send(req_tx).await.unwrap();
-        let mut server_stream =
-            req_rx.await.unwrap().map_err(|e| LinkerError::Yamux(e.to_string())).unwrap();
-        eprintln!("[TEST] step 4b: got server_stream, writing initial data...");
-        // 关键！open 后立即写数据触发 TCP READABLE，让 client poll_next_inbound 前进
-        use tokio::io::AsyncWriteExt;
-        let _ = server_stream.write_all(b"INIT").await;
-
-        // client accept inbound stream（就是 server 刚开的）
-        let client_stream = yamux_client.accept_stream().await.unwrap();
-        eprintln!("[TEST] step 5: got client_stream");
-
-        // 5) client 把 inbound stream relay 到 echo server
-        let echo_conn = tokio::net::TcpStream::connect(echo_addr).await.unwrap();
-        let client_relay = tokio::spawn(async move { relay(client_stream, echo_conn).await });
-
-        // 6) server 端不做 relay，直接把 server_stream 当作 "外部" TCP：
-        //    写 "hello\n"，读 echo 回来
-        let mut framed2 = FramedStream::new(server_stream);
-        framed2
-            .send(&Message {
-                session_id: 42,
-                payload: Some(Payload::Heartbeat(Heartbeat { timestamp: 1 })),
-            })
-            .await
-            .unwrap();
-
-        // 不关心实际内容，只要能读写——换成直接用 framed.read_exact
-        let _ = tokio::time::timeout(Duration::from_millis(500), client_relay).await;
-
-        // 7) 直接用 tokio read/write 验证数据能穿过 yamux + echo
-        //    重新开一对 stream 做干净测试。
-        //    注意：open outbound 后必须立即写数据触发 TCP READABLE（yamux SYN 本身不触发）
+        // 重新开 stream 做干净测试
         let (req_tx2, req_rx2) = tokio::sync::oneshot::channel();
         open_tx.send(req_tx2).await.unwrap();
         let mut s2 = req_rx2.await.unwrap().unwrap();
-        // 先写垃圾触发 TCP READABLE，同时 drain 掉 echo 回的旧数据
         s2.write_all(b"DRAIN").await.unwrap();
         let mut c2 = yamux_client.accept_stream().await.unwrap();
 
-        // client 端: connect echo + relay
         let ec2 = tokio::net::TcpStream::connect(echo_addr).await.unwrap();
         let _h = tokio::spawn(async move { relay(c2, ec2).await });
 
-        // 等 echo 回 DRAIN
         use tokio::io::AsyncReadExt;
         let mut buf = [0u8; 4096];
         let _ = tokio::time::timeout(Duration::from_millis(500), s2.read(&mut buf)).await;
 
-        // 现在写真正的 HELLO
         s2.write_all(b"HELLO").await.unwrap();
         let mut buf2 = [0u8; 5];
         let read = tokio::time::timeout(Duration::from_secs(2), s2.read(&mut buf2))

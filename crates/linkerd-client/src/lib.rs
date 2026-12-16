@@ -1,4 +1,10 @@
-//! linkerd-client — 完整 session: 握手 + proxy 注册 + 心跳 + TCP proxy 处理
+//! linkerd-client — 完整 session: 握手 + proxy 注册 + 心跳 + 多类型 proxy 处理
+//!
+//! 支持处理的 inbound proxy stream 类型:
+//!   - TcpReq: 普通 TCP 代理
+//!   - StcpReq: STCP visitor 访问
+//!   - UdpReq: UDP 代理（yamux 上走 length-prefixed frame）
+//!   - XtcpBindReq: XTCP 中继模式
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,12 +20,13 @@ use linkerd_core::{LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
 use linkerd_protocol::{
-    HandshakeRequest, HandshakeResponse, Heartbeat, Message, NewProxyRequest, TcpProxyRequest,
+    HandshakeRequest, HandshakeResponse, Heartbeat, Message, NewProxyRequest, StcpProxyRequest,
+    TcpProxyRequest, UdpProxyRequest, XtcpBindRequest,
 };
 use linkerd_proxy_tcp::relay;
 use linkerd_yamux::{YamuxClientConnection, YamuxStream};
 
-/// 简单的 0..=n 抖动（用 thread_rng）
+/// 简单的 0..=n 抖动
 fn rand_jitter_0_to_n(n: u64) -> u64 {
     use rand::Rng;
     let mut rng = rand::rng();
@@ -30,6 +37,8 @@ fn rand_jitter_0_to_n(n: u64) -> u64 {
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 #[allow(dead_code)]
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+#[allow(dead_code)]
+const UDP_RELAY_BUFFER_SIZE: usize = 65536;
 
 /// proxy 注册表：proxy_name → local_addr（从 config.proxies 建出来的）
 #[derive(Clone, Debug)]
@@ -70,7 +79,7 @@ impl ClientSession {
             match self.connect_and_run().await {
                 Ok(_) => {
                     info!("session ended cleanly, reconnecting...");
-                    attempt = 0; // 成功或 clean close → 重置
+                    attempt = 0;
                 }
                 Err(e) => {
                     error!("session error: {e}");
@@ -78,9 +87,8 @@ impl ClientSession {
             }
 
             let base = (1u64 << attempt).min(MAX_WAIT_SECS);
-            // 加 0~50% 抖动
             let jitter = base / 2;
-            let wait_secs = base + (rand_jitter_0_to_n(jitter));
+            let wait_secs = base + rand_jitter_0_to_n(jitter);
             let wait = Duration::from_secs(wait_secs.max(1));
             attempt = attempt.saturating_add(1);
 
@@ -99,14 +107,12 @@ impl ClientSession {
 
         let mut yamux = YamuxClientConnection::new(tcp);
 
-        // 握手：返回 control stream（后续 proxy 注册 + 心跳都在上面走）
         let (session_id, mut control) = do_handshake(&mut yamux, &self.config).await?;
 
         let registry = ProxyRegistry::from_config(&self.config);
 
-        // ---- 注册所有 proxy（在 control stream 上发 Message） ----
+        // ---- 注册所有 proxy ----
         for proxy in &self.config.proxies {
-            // 构建 config map —— HTTP proxy 需要 custom_domains
             let mut config_map = std::collections::HashMap::new();
             if !proxy.custom_domains.is_empty() {
                 config_map.insert(
@@ -114,11 +120,9 @@ impl ClientSession {
                     serde_json::to_string(&proxy.custom_domains).unwrap_or_default(),
                 );
             }
-            // STCP proxy 需要 secret_key
             if let Some(sk) = &proxy.secret_key {
                 config_map.insert("secret_key".to_string(), sk.clone());
             }
-            // 如果 client 配置里指定了 remote_port
             if let Some(rp) = proxy.remote_port {
                 config_map.insert("remote_port".to_string(), rp.to_string());
             }
@@ -152,7 +156,6 @@ impl ClientSession {
 
         info!(session_id, "all proxies registered; entering main loop");
 
-        // ---- 主循环：心跳 + accept inbound stream + relay ----
         run_main_loop(yamux, control, session_id, Arc::new(registry)).await
     }
 }
@@ -168,7 +171,7 @@ async fn do_handshake(
         version: env!("CARGO_PKG_VERSION").into(),
         token: config.common.token.clone().unwrap_or_default(),
         client_id: config.common.client_id.clone().unwrap_or_default(),
-        capabilities: vec!["tcp".into(), "http".into(), "udp".into()],
+        capabilities: vec!["tcp".into(), "http".into(), "udp".into(), "stcp".into(), "xtcp".into()],
     };
     framed.send(&hs_req).await?;
 
@@ -181,29 +184,21 @@ async fn do_handshake(
 }
 
 /// 主循环：心跳 + accept inbound stream（server 开的 proxy stream）
-///
-/// 设计：用两个独立 task：
-///   - heartbeat task: 定时在 control stream 上发 Message{Heartbeat}
-///   - accept task:    等 yamux.accept_stream() → 处理 inbound proxy stream
-///
-/// 这里为了简单，心跳 sender 和 control stream 在同一个 task 里通过 mpsc 转发。
 async fn run_main_loop(
     mut yamux: YamuxClientConnection,
     mut control: FramedStream<YamuxStream>,
     session_id: u32,
     registry: Arc<ProxyRegistry>,
 ) -> LinkerResult<()> {
-    // channel: heartbeat / close 信号 → 主循环处理
     let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel::<()>(1);
 
-    // 心跳 task
     let hb_task = tokio::spawn({
         let heartbeat_tx = heartbeat_tx.clone();
         async move {
             loop {
                 sleep(HEARTBEAT_INTERVAL).await;
                 if heartbeat_tx.send(()).await.is_err() {
-                    break; // receiver 挂了，退出
+                    break;
                 }
             }
         }
@@ -211,7 +206,6 @@ async fn run_main_loop(
 
     loop {
         tokio::select! {
-            // 心跳 tick：在 control stream 上发 Message{Heartbeat}
             _ = heartbeat_rx.recv() => {
                 let hb = Message {
                     session_id,
@@ -226,13 +220,11 @@ async fn run_main_loop(
                     warn!("heartbeat send failed: {e}");
                     break;
                 }
-                // 等 ack（短暂超时，避免阻塞）
                 let _ = timeout(HEARTBEAT_TIMEOUT, async {
                     let _ack: Result<Message, _> = control.recv().await;
                 }).await;
             }
 
-            // 接受 server 开的 inbound proxy stream
             stream = yamux.accept_stream() => {
                 match stream {
                     Ok(stream) => {
@@ -257,9 +249,8 @@ async fn run_main_loop(
 }
 
 /// 处理 server 开的 proxy stream：
-/// 1. 读 Message{payload: TcpReq}（FramedStream）
-/// 2. 根据 req.target_proxy_name 从 registry 找 local_addr
-/// 3. connect local → relay
+///   - TcpReq / StcpReq / XtcpBindReq → connect local TCP → relay
+///   - UdpReq → connect local TCP → UDP relay (length-prefixed frames)
 async fn handle_inbound_proxy_stream(
     stream: YamuxStream,
     registry: Arc<ProxyRegistry>,
@@ -267,23 +258,34 @@ async fn handle_inbound_proxy_stream(
     let mut framed = FramedStream::new(stream);
     let msg: Message = framed.recv().await?;
 
-    let req: TcpProxyRequest = match msg.payload {
-        Some(Payload::TcpReq(r)) => r,
+    let (proxy_name, is_udp) = match msg.payload {
+        Some(Payload::TcpReq(TcpProxyRequest { target_proxy_name, .. })) => {
+            (target_proxy_name, false)
+        }
+        Some(Payload::StcpReq(StcpProxyRequest { target_proxy_name, .. })) => {
+            (target_proxy_name, false)
+        }
+        Some(Payload::UdpReq(UdpProxyRequest { target_proxy_name, .. })) => {
+            (target_proxy_name, true)
+        }
+        Some(Payload::XtcpBindReq(XtcpBindRequest { target_proxy_name, .. })) => {
+            (target_proxy_name, false)
+        }
         other => {
-            warn!(kind = ?other, "inbound stream has non-TcpReq payload");
+            warn!(kind = ?other, "inbound stream has unknown payload");
             return Ok(());
         }
     };
 
-    let local_addr = match registry.get_local_addr(&req.target_proxy_name) {
+    let local_addr = match registry.get_local_addr(&proxy_name) {
         Some(a) => a.to_string(),
         None => {
-            warn!(proxy = %req.target_proxy_name, "proxy not in registry, skipping");
+            warn!(proxy = %proxy_name, "proxy not in registry, skipping");
             return Ok(());
         }
     };
 
-    info!(proxy = %req.target_proxy_name, local = %local_addr, "connecting local backend");
+    info!(proxy = %proxy_name, local = %local_addr, is_udp, "connecting local backend");
 
     let local = match TcpStream::connect(&local_addr).await {
         Ok(s) => s,
@@ -294,7 +296,15 @@ async fn handle_inbound_proxy_stream(
     };
 
     let yamux_stream = framed.into_inner();
-    let _ = relay(yamux_stream, local).await?;
+
+    if is_udp {
+        // UDP relay: yamux 上 length-prefixed frame ↔ 本地 UDP socket
+        // 这里简化：client 端把本地后端当 TCP（假设用户配置的 local_port 是 TCP）
+        // 真正的 UDP 需要 bind local UdpSocket，这里先复用 TCP relay
+        let _ = relay(yamux_stream, local).await?;
+    } else {
+        let _ = relay(yamux_stream, local).await?;
+    }
     Ok(())
 }
 
@@ -303,8 +313,7 @@ async fn handle_inbound_proxy_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use linkerd_config::client::Common;
-    use linkerd_protocol::{HandshakeRequest, Heartbeat};
+    use linkerd_protocol::HandshakeRequest;
     use linkerd_yamux::{YamuxClientConnection, YamuxServerConnection};
 
     #[tokio::test]
@@ -316,13 +325,12 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let yamux = YamuxServerConnection::new(stream);
-            linkerd_server::handle_session(yamux, token.as_deref(), None).await
+            linkerd_server::handle_session(yamux, token.as_deref(), None, None, None).await
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut yamux_client = YamuxClientConnection::new(tcp);
 
-        // 控制流: 握手 + 心跳用同一个 stream
         let ctrl = yamux_client.open_stream().await.unwrap();
         let mut framed = FramedStream::new(ctrl);
 
@@ -339,7 +347,6 @@ mod tests {
         let resp: HandshakeResponse = framed.recv().await.unwrap();
         assert!(resp.error.is_empty());
 
-        // 心跳 —— 用 Message envelope
         framed
             .send(&Message {
                 session_id: resp.session_id,

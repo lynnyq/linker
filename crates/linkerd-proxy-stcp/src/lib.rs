@@ -1,10 +1,10 @@
-//! linkerd-proxy-stcp — STCP (Secret TCP) 代理实现
+//! linkerd-proxy-stcp — STCP (Secret TCP) 代理
 //!
-//! 与普通 TCP 的区别: Server 不暴露端口，只有知道 secret_key 的 visitor 才能访问。
-//! 类似 frp 的 stcp 模式。
+//! 定义配置类型和校验逻辑。核心 registry + relay 在 server/client crate 里实现。
 
 use linkerd_core::LinkerResult;
 
+#[derive(Debug, Clone)]
 pub struct StcpProxyConfig {
     pub name: String,
     pub local_ip: String,
