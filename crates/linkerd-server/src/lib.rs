@@ -357,31 +357,83 @@ pub async fn handle_session(
                 }
             }
             Payload::XtcpBindReq(req) => {
-                // XTCP bind request
-                // 1. 查找 owner
-                // 2. 如果 registry 里已有 owner 的 NAT 结果 → 用；否则走中继
-                // 3. 立刻回 visitor XtcpBindResp
                 let key = format!("{}:{}", req.target_proxy_name, req.secret_key);
+                let proxy_name = req.target_proxy_name.clone();
+                let secret_key = req.secret_key.clone();
 
-                // 回复 visitor — 先给中继地址，让它能连上
+                // 立即回 visitor — 先给 relay 地址，不阻塞连接
                 let bind_addr = format!("0.0.0.0:{DEFAULT_HTTP_INGRESS_PORT}");
                 let resp = Message {
                     session_id,
                     payload: Some(Payload::XtcpBindResp(linkerd_protocol::XtcpBindResponse {
                         success: true,
-                        bind_addr,
+                        bind_addr: bind_addr.clone(),
                         error: String::new(),
                     })),
                 };
                 let _ = framed.send(&resp).await;
+
+                // 取 owner 注册 + NAT 结果
+                let owner_entry = match stcp_registry.as_ref() {
+                    Some(reg) => reg.read().await.get(&key).cloned(),
+                    None => None,
+                };
                 let nat_info = XTCP_NAT_REGISTRY.read().await.get(&key).cloned();
+                let owner_ext_addr =
+                    nat_info.as_ref().map(|(_, ext)| ext.clone()).unwrap_or_default();
+
+                // 判断 P2P 是否可能
+                let p2p_possible = if let Some((nat_type, _)) = nat_info.as_ref() {
+                    use linkerd_proxy_xtcp::{NatType, can_p2p};
+                    let owner_nat = match nat_type.as_str() {
+                        "open" => NatType::Open,
+                        "full_cone" => NatType::FullCone,
+                        "restricted_cone" => NatType::RestrictedCone,
+                        "port_restricted" => NatType::PortRestricted,
+                        "symmetric" => NatType::Symmetric,
+                        "blocked" => NatType::Blocked,
+                        _ => NatType::Unknown,
+                    };
+                    can_p2p(owner_nat, NatType::Unknown)
+                } else {
+                    false
+                };
+
                 info!(
-                    proxy = %req.target_proxy_name,
-                    xtcp_nat = ?nat_info,
-                    "xtcp bind accepted (relay fallback)"
+                    proxy = %proxy_name,
+                    has_owner = owner_entry.is_some(),
+                    owner_ext = %owner_ext_addr,
+                    p2p_possible,
+                    "xtcp bind accepted"
                 );
 
-                // 同时启动中继数据流（复用 STCP relay）
+                if p2p_possible {
+                    // spawn P2P 协商（不阻塞当前 session）
+                    let visitor_open_tx = open_tx.clone();
+                    let owner_open_tx = owner_entry.as_ref().map(|e| e.open_tx.clone());
+                    let proxy_name_sp = proxy_name.clone();
+
+                    tokio::spawn(async move {
+                        match run_xtcp_p2p_negotiation(
+                            visitor_open_tx,
+                            owner_open_tx,
+                            owner_ext_addr,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                info!(proxy = %proxy_name_sp,
+                                    "XTCP P2P hole punching SUCCESS — direct UDP path");
+                            }
+                            _ => {
+                                info!(proxy = %proxy_name_sp,
+                                    "XTCP P2P failed, falling back to relay");
+                            }
+                        }
+                    });
+                }
+
+                // 无论 P2P 成不成，都启动 relay 作为 fallback
                 if let Some(reg) = stcp_registry.clone() {
                     handle_stcp_visitor(
                         open_tx.clone(),
@@ -389,8 +441,8 @@ pub async fn handle_session(
                         session_id,
                         &StcpProxyRequest {
                             connection_id: 0,
-                            target_proxy_name: req.target_proxy_name.clone(),
-                            secret_key: req.secret_key.clone(),
+                            target_proxy_name: proxy_name,
+                            secret_key,
                         },
                     )
                     .await;
@@ -655,6 +707,112 @@ async fn handle_external_connect(
     let (ab, ba) = relay(ys, ext_stream).await?;
     info!(bytes_in = ab, bytes_out = ba, proxy = %proxy_name, "relay closed");
     Ok(())
+}
+
+// ============================================================
+// XTCP P2P Hole Punching Negotiation
+//
+// Server 作为中间人，在两条 yamux outbound stream 上协调 owner + visitor 做 UDP 打洞：
+//   1. 给两边各开一条 yamux stream
+//   2. 两边各 bind UDP socket + STUN 检测 + 尝试打洞对方的地址
+//   3. Server 收集两边的 external_addr 交换给对方
+//   4. 两边都 p2p_ready 即打洞成功
+// ============================================================
+
+async fn open_yamux_stream(open_tx: &OpenSender) -> LinkerResult<linkerd_yamux::YamuxStream> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    open_tx.send(tx).await.map_err(|_| LinkerError::Yamux("driver gone".into()))?;
+    rx.await
+        .map_err(|_| LinkerError::Yamux("driver dropped".into()))?
+        .map_err(|e| LinkerError::Yamux(e.to_string()))
+}
+
+/// 完整 XTCP P2P 协商。返回 `Ok(true)` 表示 owner + visitor 都打洞成功。
+/// 失败时 owner/visitor 的 UDP socket 由 client 端自己清理。
+async fn run_xtcp_p2p_negotiation(
+    visitor_open_tx: OpenSender,
+    owner_open_tx: Option<OpenSender>,
+    owner_ext_addr: String,
+) -> LinkerResult<bool> {
+    use tokio::time::Duration;
+
+    let owner_open_tx = match owner_open_tx {
+        Some(tx) => tx,
+        None => return Ok(false),
+    };
+
+    let timeout = Duration::from_secs(5);
+
+    // --- Step 1: 开两条 yamux outbound stream ---
+    let owner_stream = match tokio::time::timeout(timeout, open_yamux_stream(&owner_open_tx)).await
+    {
+        Ok(Ok(s)) => s,
+        _ => return Ok(false),
+    };
+    let visitor_stream =
+        match tokio::time::timeout(timeout, open_yamux_stream(&visitor_open_tx)).await {
+            Ok(Ok(s)) => s,
+            _ => return Ok(false),
+        };
+
+    // --- Step 2: 发初始 P2pRequest ---
+    let mut owner_framed = FramedStream::new(owner_stream);
+    let mut visitor_framed = FramedStream::new(visitor_stream);
+
+    // Owner 这边暂时不知道 visitor 的 external_addr，先让它做 NAT 检测 + bind
+    let owner_init = Message {
+        session_id: 0,
+        payload: Some(Payload::XtcpP2pReq(linkerd_protocol::XtcpP2pRequest {
+            role: "owner".into(),
+            target_addr: String::new(),
+            bind_port: 0,
+        })),
+    };
+    // Visitor 知道 owner 的 external_addr → 直接打洞
+    let visitor_init = Message {
+        session_id: 0,
+        payload: Some(Payload::XtcpP2pReq(linkerd_protocol::XtcpP2pRequest {
+            role: "visitor".into(),
+            target_addr: owner_ext_addr,
+            bind_port: 0,
+        })),
+    };
+    let _ = owner_framed.send(&owner_init).await;
+    let _ = visitor_framed.send(&visitor_init).await;
+
+    // --- Step 3: 等 visitor 的 P2pResponse → 拿到 visitor 的 external_addr ---
+    let visitor_resp = match tokio::time::timeout(timeout, visitor_framed.recv::<Message>()).await {
+        Ok(Ok(Message { payload: Some(Payload::XtcpP2pResp(r)), .. })) => r,
+        _ => return Ok(false),
+    };
+
+    // --- Step 4: 把 visitor 的 external_addr 告诉 owner，让它也打洞 ---
+    let owner_second = Message {
+        session_id: 0,
+        payload: Some(Payload::XtcpP2pReq(linkerd_protocol::XtcpP2pRequest {
+            role: "owner".into(),
+            target_addr: visitor_resp.external_addr.clone(),
+            bind_port: 0,
+        })),
+    };
+    let _ = owner_framed.send(&owner_second).await;
+
+    // --- Step 5: 等 owner 的 P2pResponse ---
+    let owner_resp = match tokio::time::timeout(timeout, owner_framed.recv::<Message>()).await {
+        Ok(Ok(Message { payload: Some(Payload::XtcpP2pResp(r)), .. })) => r,
+        _ => return Ok(false),
+    };
+
+    let both_ready = visitor_resp.p2p_ready && owner_resp.p2p_ready;
+    info!(
+        visitor_p2p_ready = visitor_resp.p2p_ready,
+        owner_p2p_ready = owner_resp.p2p_ready,
+        visitor_ext = %visitor_resp.external_addr,
+        owner_ext = %owner_resp.external_addr,
+        "xtcp P2P negotiation result"
+    );
+
+    Ok(both_ready)
 }
 
 // ============================================================

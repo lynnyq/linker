@@ -40,6 +40,8 @@ message Message {
     XtcpNatTypeResponse xtcp_nat_resp = 131;
     XtcpBindRequest xtcp_bind_req = 132;
     XtcpBindResponse xtcp_bind_resp = 133;
+    XtcpP2pRequest xtcp_p2p_req = 134;
+    XtcpP2pResponse xtcp_p2p_resp = 135;
   }
 }
 
@@ -167,4 +169,23 @@ message XtcpBindResponse {
   bool success = 1;
   string bind_addr = 2;
   string error = 3;
+}
+
+// XTCP P2P 打洞协商（在独立 yamux stream 上交换）
+// 流程:
+//   1. server 在两条 yamux outbound stream（owner + visitor）上分别发 P2pRequest
+//   2. 两端各 bind UDP socket，做 STUN 检测，同时尝试打洞 target_addr
+//   3. 打洞成功或超时后回 P2pResponse
+//   4. server 根据两边 p2p_ready 决定走 P2P 还是 relay
+message XtcpP2pRequest {
+  string role = 1;          // "owner" or "visitor"
+  string target_addr = 2;   // 对方的公网地址（如果已知），用于打洞；空则只做 NAT 检测
+  int32  bind_port = 3;     // 建议 bind 的本地端口（0=随机）
+}
+
+message XtcpP2pResponse {
+  bool success = 1;
+  string local_addr = 2;    // 实际 bind 的本地 UDP 地址
+  string external_addr = 3; // STUN 检测到的公网反射地址
+  bool p2p_ready = 4;       // 是否已经收到对方的 UDP 包（打洞成功）
 }

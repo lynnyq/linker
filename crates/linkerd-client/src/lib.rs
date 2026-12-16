@@ -307,14 +307,20 @@ async fn run_main_loop(
 }
 
 /// 处理 server 开的 proxy stream：
+///   - XtcpP2pReq → UDP hole punching 协商
 ///   - TcpReq / StcpReq / XtcpBindReq → connect local TCP → relay
-///   - UdpReq → connect local TCP → UDP relay (length-prefixed frames)
+///   - UdpReq → UDP relay (length-prefixed frames)
 async fn handle_inbound_proxy_stream(
     stream: YamuxStream,
     registry: Arc<ProxyRegistry>,
 ) -> LinkerResult<()> {
     let mut framed = FramedStream::new(stream);
     let msg: Message = framed.recv().await?;
+
+    // XTCP P2P 打洞协商 —— 独立 handler
+    if let Some(Payload::XtcpP2pReq(req)) = msg.payload {
+        return handle_xtcp_p2p_stream(framed, req).await;
+    }
 
     let (proxy_name, is_udp) = match msg.payload {
         Some(Payload::TcpReq(TcpProxyRequest { target_proxy_name, .. })) => {
@@ -363,6 +369,161 @@ async fn handle_inbound_proxy_stream(
     } else {
         let _ = relay(yamux_stream, local).await?;
     }
+    Ok(())
+}
+
+// ============================================================
+// XTCP P2P Hole Punching Client Side
+//
+// 收到 server 的 XtcpP2pReq → bind UDP socket + STUN 检测 + 打洞 target_addr
+// 打洞成功（收到对方 UDP 包）或超时后回 XtcpP2pResp
+// 如果 server 后续又发新的 target_addr（server 交换了两边地址后）→ 继续打洞
+// ============================================================
+
+use std::net::SocketAddr;
+use tokio::net::UdpSocket;
+use tokio::sync::Notify;
+
+async fn handle_xtcp_p2p_stream(
+    mut framed: FramedStream<YamuxStream>,
+    first_req: linkerd_protocol::XtcpP2pRequest,
+) -> LinkerResult<()> {
+    use linkerd_proxy_xtcp::detect_nat_type;
+
+    info!(role = %first_req.role, "xtcp P2P stream opened");
+
+    // --- bind UDP socket ---
+    let bind_port = if first_req.bind_port > 0 { first_req.bind_port as u16 } else { 0 };
+    let bind_addr: SocketAddr = format!("0.0.0.0:{bind_port}").parse().unwrap();
+    let socket = match UdpSocket::bind(bind_addr).await {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            warn!("UDP bind failed: {e}");
+            let _ = framed
+                .send(&Message {
+                    session_id: 0,
+                    payload: Some(Payload::XtcpP2pResp(linkerd_protocol::XtcpP2pResponse {
+                        success: false,
+                        local_addr: String::new(),
+                        external_addr: String::new(),
+                        p2p_ready: false,
+                    })),
+                })
+                .await;
+            return Ok(());
+        }
+    };
+    let local_addr = socket.local_addr()?.to_string();
+
+    // --- STUN NAT 检测 ---
+    let (nat_type, external_addr) = match detect_nat_type().await {
+        Ok((n, ext)) => (n.as_str().to_string(), ext),
+        Err(_) => ("unknown".to_string(), String::new()),
+    };
+    info!(
+        role = %first_req.role,
+        local = %local_addr,
+        nat = %nat_type,
+        ext = %external_addr,
+        "UDP socket ready"
+    );
+
+    // --- 启动 UDP 监听 task：检测有没有收到对方的包（打洞成功）---
+    let p2p_notify = Arc::new(Notify::new());
+    let p2p_ready_clone = Arc::clone(&p2p_notify);
+    let socket_clone = Arc::clone(&socket);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 1500];
+        loop {
+            match socket_clone.recv_from(&mut buf).await {
+                Ok((n, from)) => {
+                    info!(nbytes = n, from = %from, "P2P listener got UDP packet");
+                    p2p_ready_clone.notify_waiters();
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // --- 第一次打洞（如果有 target_addr）---
+    if !first_req.target_addr.is_empty() {
+        if let Ok(addr) = first_req.target_addr.parse::<SocketAddr>() {
+            for _ in 0..3 {
+                let _ = socket.send_to(&[0u8; 1], addr).await;
+            }
+            info!(role = %first_req.role, target = %addr, "sent hole-punch packets");
+        }
+    }
+
+    // --- 回 P2pResponse（第一次：p2p_ready=false，因为可能还没收到对方包）---
+    let send_resp = |p2p_ready: bool, local: String, ext: String| Message {
+        session_id: 0,
+        payload: Some(Payload::XtcpP2pResp(linkerd_protocol::XtcpP2pResponse {
+            success: true,
+            local_addr: local,
+            external_addr: ext,
+            p2p_ready,
+        })),
+    };
+
+    // 等一下看看 p2p_ready 能不能立刻 true（Open NAT 的话可能直接收到）
+    let p2p_ready = timeout(Duration::from_millis(500), p2p_notify.notified()).await.is_ok();
+
+    let _ = framed.send(&send_resp(p2p_ready, local_addr.clone(), external_addr.clone())).await;
+
+    // --- 循环：等 server 发后续的 P2pRequest（带新的 target_addr），或者超时 ---
+    // Server 会在收到 visitor 的 ext_addr 后，再给 owner 发一次带 target_addr 的 P2pRequest
+    // 同时也等 UDP listener 通知 p2p_ready
+    let deadline = Duration::from_secs(4); // 总共留 4s 协商（server 有 5s timeout）
+    let start = std::time::Instant::now();
+
+    while start.elapsed() < deadline {
+        // 同时等 server 消息 和 UDP p2p_ready
+        tokio::select! {
+            _ = p2p_notify.notified() => {
+                // 打洞成功！再回一次告诉 server
+                info!(role = %first_req.role, "P2P HOLE PUNCHED!");
+                let _ = framed
+                    .send(&send_resp(true, local_addr.clone(), external_addr.clone()))
+                    .await;
+                break;
+            }
+            msg_res = framed.recv::<Message>() => {
+                match msg_res {
+                    Ok(Message { payload: Some(Payload::XtcpP2pReq(second_req)), .. }) => {
+                        // Server 给了新的 target_addr（对方的 external_addr）
+                        if !second_req.target_addr.is_empty() {
+                            if let Ok(addr) = second_req.target_addr.parse::<SocketAddr>() {
+                                for _ in 0..5 {
+                                    let _ = socket.send_to(&[0u8; 1], addr).await;
+                                }
+                                info!(role = %first_req.role, target = %addr, "sent more hole-punch packets");
+                            }
+                        }
+                        // 检查下 p2p_ready
+                        let p2p_now = timeout(Duration::from_millis(500), p2p_notify.notified())
+                            .await
+                            .is_ok();
+                        let _ = framed
+                            .send(&send_resp(p2p_now, local_addr.clone(), external_addr.clone()))
+                            .await;
+                        if p2p_now {
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        // 其他 message 类型，忽略
+                    }
+                    Err(_) => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                // 轮询 continue
+            }
+        }
+    }
+
+    info!(role = %first_req.role, "xtcp P2P negotiation stream closing");
     Ok(())
 }
 
