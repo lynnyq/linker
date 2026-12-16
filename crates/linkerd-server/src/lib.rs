@@ -1,10 +1,11 @@
 //! linkerd-server — accept loop + client session + proxy registry + listener tasks
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use linkerd_config::server::ServerConfig;
 use linkerd_core::{LinkerError, LinkerResult};
@@ -14,19 +15,24 @@ use linkerd_protocol::{
     CloseProxyResponse, HandshakeRequest, HandshakeResponse, HeartbeatAck, Message,
     NewProxyRequest, NewProxyResponse,
 };
+use linkerd_proxy_http::{HttpRouteTableV2, RouteEntry};
 use linkerd_yamux::YamuxServerConnection;
 
 use linkerd_proxy_tcp::relay;
 
 static SESSION_COUNTER: AtomicU32 = AtomicU32::new(1);
 
+/// HTTP ingress 默认监听端口 (所有 HTTP proxy 共享)
+const DEFAULT_HTTP_INGRESS_PORT: u16 = 8080;
+
 pub struct Server {
     config: ServerConfig,
+    http_routes: HttpRouteTableV2,
 }
 
 impl Server {
     pub fn new(config: ServerConfig) -> Self {
-        Server { config }
+        Server { config, http_routes: HttpRouteTableV2::new() }
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
@@ -35,15 +41,17 @@ impl Server {
         info!("linkerd-server listening on {addr}");
 
         let token = self.config.common.token.clone();
+        let http_routes = self.http_routes.clone();
 
         loop {
             let (stream, peer) = listener.accept().await?;
             info!("new connection from {peer}");
 
             let token = token.clone();
+            let http_routes = http_routes.clone();
             tokio::spawn(async move {
                 let yamux = YamuxServerConnection::new(stream);
-                if let Err(e) = handle_session(yamux, token.as_deref()).await {
+                if let Err(e) = handle_session(yamux, token.as_deref(), Some(http_routes)).await {
                     warn!("session error from {peer}: {e}");
                 }
             });
@@ -60,6 +68,7 @@ type OpenSender = mpsc::Sender<
 pub async fn handle_session(
     mut yamux: YamuxServerConnection,
     token: Option<&str>,
+    http_routes: Option<HttpRouteTableV2>,
 ) -> LinkerResult<()> {
     // 控制流 = client 开的第一个 inbound stream
     let control_stream = yamux.accept_stream().await?;
@@ -137,31 +146,70 @@ pub async fn handle_session(
                 }
             }
             Payload::NewProxyReq(req) => {
-                match setup_proxy(session_id, open_tx.clone(), &req).await {
-                    Ok(port) => {
-                        info!(name = %req.proxy_name, port, "proxy registered");
-                        let resp = Message {
-                            session_id,
-                            payload: Some(Payload::NewProxyResp(NewProxyResponse {
-                                success: true,
-                                remote_port: port as u32,
-                                custom_domain: String::new(),
-                                error: String::new(),
-                            })),
-                        };
-                        framed.send(&resp).await?;
+                // ---- HTTP proxy: 共享 ingress port + Host 路由 ----
+                if req.proxy_type.eq_ignore_ascii_case("http") {
+                    match register_http_proxy(
+                        session_id,
+                        open_tx.clone(),
+                        http_routes.clone(),
+                        &req,
+                    )
+                    .await
+                    {
+                        Ok(domain) => {
+                            info!(name = %req.proxy_name, domain = %domain, "http proxy registered");
+                            let resp = Message {
+                                session_id,
+                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
+                                    success: true,
+                                    remote_port: DEFAULT_HTTP_INGRESS_PORT as u32,
+                                    custom_domain: domain,
+                                    error: String::new(),
+                                })),
+                            };
+                            framed.send(&resp).await?;
+                        }
+                        Err(e) => {
+                            let resp = Message {
+                                session_id,
+                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
+                                    success: false,
+                                    remote_port: 0,
+                                    custom_domain: String::new(),
+                                    error: e.to_string(),
+                                })),
+                            };
+                            framed.send(&resp).await?;
+                        }
                     }
-                    Err(e) => {
-                        let resp = Message {
-                            session_id,
-                            payload: Some(Payload::NewProxyResp(NewProxyResponse {
-                                success: false,
-                                remote_port: 0,
-                                custom_domain: String::new(),
-                                error: e.to_string(),
-                            })),
-                        };
-                        framed.send(&resp).await?;
+                } else {
+                    // ---- TCP/STCP/UDP proxy: 每个 bind 独立端口 ----
+                    match setup_proxy(session_id, open_tx.clone(), &req).await {
+                        Ok(port) => {
+                            info!(name = %req.proxy_name, port, "proxy registered");
+                            let resp = Message {
+                                session_id,
+                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
+                                    success: true,
+                                    remote_port: port as u32,
+                                    custom_domain: String::new(),
+                                    error: String::new(),
+                                })),
+                            };
+                            framed.send(&resp).await?;
+                        }
+                        Err(e) => {
+                            let resp = Message {
+                                session_id,
+                                payload: Some(Payload::NewProxyResp(NewProxyResponse {
+                                    success: false,
+                                    remote_port: 0,
+                                    custom_domain: String::new(),
+                                    error: e.to_string(),
+                                })),
+                            };
+                            framed.send(&resp).await?;
+                        }
                     }
                 }
             }
@@ -185,6 +233,82 @@ pub async fn handle_session(
     yamux.close().await;
     info!(session_id, client_id = %client_id, "session ended");
     Ok(())
+}
+
+// ---- HTTP proxy 注册 + lazy ingress start ----
+
+/// 全局 ingress listener 启动状态 —— OnceLock 保证只启动一次
+static HTTP_INGRESS_STARTED: std::sync::OnceLock<tokio::sync::Mutex<bool>> =
+    std::sync::OnceLock::new();
+
+fn get_ingress_started() -> &'static tokio::sync::Mutex<bool> {
+    HTTP_INGRESS_STARTED.get_or_init(|| tokio::sync::Mutex::new(false))
+}
+
+/// Lazy start HTTP ingress listener (所有 HTTP proxy 共享一个端口)
+async fn ensure_http_ingress_started(routes: HttpRouteTableV2) {
+    let mut started = get_ingress_started().lock().await;
+    if *started {
+        return;
+    }
+    *started = true;
+
+    let addr = format!("0.0.0.0:{DEFAULT_HTTP_INGRESS_PORT}");
+    info!("🚀 starting HTTP ingress on {addr}");
+    tokio::spawn(async move {
+        if let Err(e) = linkerd_proxy_http::start_http_ingress(&addr, routes).await {
+            error!("HTTP ingress error: {e}");
+        }
+    });
+}
+
+/// 注册 HTTP proxy: 解析 custom_domains → 加进路由表 → lazy start ingress
+async fn register_http_proxy(
+    session_id: u32,
+    open_tx: OpenSender,
+    http_routes: Option<HttpRouteTableV2>,
+    req: &NewProxyRequest,
+) -> LinkerResult<String> {
+    let routes =
+        http_routes.ok_or_else(|| LinkerError::Proxy("HTTP route table not available".into()))?;
+
+    // 从 config map 里取 custom_domains (client 会序列化整个 custom_domains list 为 JSON)
+    let custom_domains = req
+        .config
+        .get("custom_domains")
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .ok_or_else(|| {
+            LinkerError::Proxy(format!(
+                "HTTP proxy '{}': config['custom_domains'] must be JSON array",
+                req.proxy_name
+            ))
+        })?;
+
+    if custom_domains.is_empty() {
+        return Err(LinkerError::Proxy(format!(
+            "HTTP proxy '{}': at least one custom_domain required",
+            req.proxy_name
+        )));
+    }
+
+    // 加每个 domain → RouteEntry
+    for domain in &custom_domains {
+        routes
+            .add(
+                domain,
+                RouteEntry {
+                    session_id,
+                    proxy_name: req.proxy_name.clone(),
+                    open_tx: open_tx.clone(),
+                },
+            )
+            .await;
+    }
+
+    // Lazy start ingress
+    ensure_http_ingress_started(routes.clone()).await;
+
+    Ok(custom_domains[0].clone())
 }
 
 // ---- setup proxy: bind listener + spawn task ----
@@ -311,7 +435,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let yamux = YamuxServerConnection::new(stream);
-            handle_session(yamux, token.as_deref()).await
+            handle_session(yamux, token.as_deref(), None).await
         });
 
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();

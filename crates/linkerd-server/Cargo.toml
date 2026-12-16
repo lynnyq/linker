@@ -16,6 +16,7 @@ linkerd-config = { path = "../linkerd-config" }
 linkerd-protocol = { path = "../linkerd-protocol" }
 linkerd-yamux = { path = "../linkerd-yamux" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
+linkerd-proxy-http = { path = "../linkerd-proxy-http" }
 linkerd-dashboard = { path = "../linkerd-dashboard", optional = true }
 tokio = { workspace = true }
 clap = { workspace = true }
@@ -23,6 +24,7 @@ tracing = { workspace = true }
 metrics = { workspace = true }
 anyhow = { workspace = true }
 yamux = "0.13"
+serde_json = { workspace = true }
 
 [features]
 default = []

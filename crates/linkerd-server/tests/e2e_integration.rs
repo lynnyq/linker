@@ -104,7 +104,7 @@ async fn test_e2e_tcp_proxy_full_pipeline() {
             let (stream, _) = server_listener.accept().await.unwrap();
             let yamux = linkerd_yamux::YamuxServerConnection::new(stream);
             server_ready_tx.send(()).await.unwrap();
-            let _ = linkerd_server::handle_session(yamux, Some(&token)).await;
+            let _ = linkerd_server::handle_session(yamux, Some(&token), None).await;
         }
     });
     println!("[E2E] ② linkerd-server on {server_addr}");

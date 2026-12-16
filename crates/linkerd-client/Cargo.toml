@@ -22,6 +22,7 @@ tracing = { workspace = true }
 metrics = { workspace = true }
 anyhow = { workspace = true }
 rand = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 linkerd-server = { path = "../linkerd-server" }

@@ -84,11 +84,7 @@ impl ClientSession {
             let wait = Duration::from_secs(wait_secs.max(1));
             attempt = attempt.saturating_add(1);
 
-            info!(
-                attempt,
-                wait_secs = wait.as_secs(),
-                "backoff: reconnecting in {wait:?}"
-            );
+            info!(attempt, wait_secs = wait.as_secs(), "backoff: reconnecting in {wait:?}");
             sleep(wait).await;
         }
     }
@@ -110,10 +106,27 @@ impl ClientSession {
 
         // ---- 注册所有 proxy（在 control stream 上发 Message） ----
         for proxy in &self.config.proxies {
+            // 构建 config map —— HTTP proxy 需要 custom_domains
+            let mut config_map = std::collections::HashMap::new();
+            if !proxy.custom_domains.is_empty() {
+                config_map.insert(
+                    "custom_domains".to_string(),
+                    serde_json::to_string(&proxy.custom_domains).unwrap_or_default(),
+                );
+            }
+            // STCP proxy 需要 secret_key
+            if let Some(sk) = &proxy.secret_key {
+                config_map.insert("secret_key".to_string(), sk.clone());
+            }
+            // 如果 client 配置里指定了 remote_port
+            if let Some(rp) = proxy.remote_port {
+                config_map.insert("remote_port".to_string(), rp.to_string());
+            }
+
             let reg_req = NewProxyRequest {
                 proxy_name: proxy.name.clone(),
                 proxy_type: proxy.proxy_type.clone(),
-                config: Default::default(),
+                config: config_map,
             };
             let msg = Message { session_id, payload: Some(Payload::NewProxyReq(reg_req)) };
             control.send(&msg).await?;
@@ -303,7 +316,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let yamux = YamuxServerConnection::new(stream);
-            linkerd_server::handle_session(yamux, token.as_deref()).await
+            linkerd_server::handle_session(yamux, token.as_deref(), None).await
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();

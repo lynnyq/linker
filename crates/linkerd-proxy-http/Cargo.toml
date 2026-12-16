@@ -1,16 +1,13 @@
 [package]
 name = "linkerd-proxy-http"
-description = "HTTP/HTTPS proxy with Host-based routing for linker"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
-
-[lib]
-path = "src/lib.rs"
 
 [dependencies]
 linkerd-core = { path = "../linkerd-core" }
+linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
+linkerd-yamux = { path = "../linkerd-yamux" }
 tokio = { workspace = true }
 tracing = { workspace = true }
-axum = { workspace = true }
+serde_json = { workspace = true }
+yamux = "0.13"

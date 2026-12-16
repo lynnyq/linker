@@ -916,6 +916,7 @@ dependencies = [
  "linkerd-yamux",
  "metrics",
  "rand",
+ "serde_json",
  "tokio",
  "tracing",
  "yamux",
@@ -970,10 +971,13 @@ dependencies = [
 name = "linkerd-proxy-http"
 version = "0.1.0"
 dependencies = [
- "axum",
  "linkerd-core",
+ "linkerd-proxy-tcp",
+ "linkerd-yamux",
+ "serde_json",
  "tokio",
  "tracing",
+ "yamux",
 ]
 
 [[package]]
@@ -1026,9 +1030,11 @@ dependencies = [
  "linkerd-core",
  "linkerd-dashboard",
  "linkerd-protocol",
+ "linkerd-proxy-http",
  "linkerd-proxy-tcp",
  "linkerd-yamux",
  "metrics",
+ "serde_json",
  "tokio",
  "tracing",
  "yamux",
