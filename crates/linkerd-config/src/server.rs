@@ -26,6 +26,11 @@ pub struct Common {
     pub tls_only: bool,
     pub cert_file: Option<String>,
     pub key_file: Option<String>,
+    /// CA 证书文件（验证 client 证书）
+    pub ca_file: Option<String>,
+    /// 是否开启 mTLS 双向证书验证
+    #[serde(default)]
+    pub mtls_enable: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

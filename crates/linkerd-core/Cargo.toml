@@ -19,3 +19,7 @@ anyhow = { workspace = true }
 prost = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+webpki-roots = { workspace = true }

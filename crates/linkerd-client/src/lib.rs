@@ -105,7 +105,22 @@ impl ClientSession {
             .await
             .map_err(|_| LinkerError::Connection("connect timeout".into()))??;
 
-        let mut yamux = YamuxClientConnection::new(tcp);
+        // TLS wrap（如果启用）
+        let mut yamux = if self.config.common.tls_enable {
+            let connector = linkerd_core::tls::build_connector(
+                self.config.common.ca_file.as_deref(),
+                self.config.common.insecure,
+                self.config.common.cert_file.as_deref(),
+                self.config.common.key_file.as_deref(),
+            )?;
+            let tls_stream =
+                linkerd_core::tls::connect_stream(&connector, &self.config.common.server_addr, tcp)
+                    .await?;
+            info!("TLS handshake ok");
+            YamuxClientConnection::new(tls_stream)
+        } else {
+            YamuxClientConnection::new(tcp)
+        };
 
         let (session_id, mut control) = do_handshake(&mut yamux, &self.config).await?;
 

@@ -92,6 +92,32 @@ impl Server {
         let listener = TcpListener::bind(&addr).await?;
         info!("linkerd-server listening on {addr}");
 
+        // 提前 build TLS acceptor（如果启用）
+        let tls_acceptor = if self.config.common.tls_only {
+            let cert = self
+                .config
+                .common
+                .cert_file
+                .as_deref()
+                .ok_or_else(|| LinkerError::Config("tls_only requires cert_file".into()))?;
+            let key = self
+                .config
+                .common
+                .key_file
+                .as_deref()
+                .ok_or_else(|| LinkerError::Config("tls_only requires key_file".into()))?;
+            let acceptor = linkerd_core::tls::build_acceptor(
+                cert,
+                key,
+                self.config.common.ca_file.as_deref(),
+                self.config.common.mtls_enable,
+            )?;
+            info!("TLS acceptor built (mtls={})", self.config.common.mtls_enable);
+            Some(acceptor)
+        } else {
+            None
+        };
+
         let token = self.config.common.token.clone();
         let http_routes = self.http_routes.clone();
         let stcp_registry = self.stcp_registry.clone();
@@ -107,8 +133,22 @@ impl Server {
             let stcp_registry = stcp_registry.clone();
             let udp_registry = udp_registry.clone();
             let dashboard = dashboard.clone();
+            let tls_acceptor = tls_acceptor.clone();
+
             tokio::spawn(async move {
-                let yamux = YamuxServerConnection::new(stream);
+                // TLS 握手（如果启用）
+                let yamux = if let Some(acceptor) = tls_acceptor {
+                    match acceptor.accept(stream).await {
+                        Ok(tls_stream) => YamuxServerConnection::new(tls_stream),
+                        Err(e) => {
+                            warn!("TLS handshake failed from {peer}: {e}");
+                            return;
+                        }
+                    }
+                } else {
+                    YamuxServerConnection::new(stream)
+                };
+
                 if let Err(e) = handle_session(
                     yamux,
                     token.as_deref(),

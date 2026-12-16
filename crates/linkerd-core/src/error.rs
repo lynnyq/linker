@@ -30,6 +30,9 @@ pub enum LinkerError {
     #[error("Connection error: {0}")]
     Connection(String),
 
+    #[error("TLS error: {0}")]
+    Tls(String),
+
     #[error("{0}")]
     Other(String),
 }

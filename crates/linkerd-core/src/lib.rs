@@ -11,6 +11,7 @@ pub mod error;
 pub mod logging;
 pub mod metrics;
 pub mod state;
+pub mod tls;
 
 pub use error::{LinkerError, LinkerResult};
 pub use logging::init_logging;

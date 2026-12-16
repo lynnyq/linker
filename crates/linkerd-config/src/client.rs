@@ -20,6 +20,14 @@ pub struct Common {
     #[serde(default)]
     pub tls_enable: bool,
     pub client_id: Option<String>,
+    /// CA 证书文件（验证 server 证书）
+    pub ca_file: Option<String>,
+    /// 跳过证书验证（开发用）
+    #[serde(default)]
+    pub insecure: bool,
+    /// client 证书文件（mTLS）
+    pub cert_file: Option<String>,
+    pub key_file: Option<String>,
 }
 
 fn default_server_port() -> u16 {
