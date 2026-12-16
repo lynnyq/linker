@@ -6,6 +6,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proto_file = workspace_root.join("proto/linker.proto");
     let proto_dir = workspace_root.join("proto");
 
+    println!("cargo:rerun-if-changed={}", proto_file.display());
+
     prost_build::compile_protos(&[proto_file], &[proto_dir])?;
     Ok(())
 }

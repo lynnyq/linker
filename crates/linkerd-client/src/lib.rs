@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use linkerd_proxy_xtcp::{detect_nat_type, NatType};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
@@ -166,6 +167,48 @@ impl ClientSession {
                 );
             } else {
                 warn!(proxy = %proxy.name, error = %resp.error, "proxy register failed");
+                continue;
+            }
+
+            // ---- XTCP proxy: 主动做 NAT 检测并上报 ----
+            if proxy.proxy_type == "xtcp" {
+                let proxy_name = proxy.name.clone();
+                let yamux_open_tx = yamux.open_tx();
+                tokio::spawn(async move {
+                    info!(proxy = %proxy_name, "doing NAT detection (STUN)...");
+                    match detect_nat_type().await {
+                        Ok((nat, ext_addr)) => {
+                            let nat_str = nat.as_str().to_string();
+                            info!(proxy = %proxy_name, nat_type = %nat_str, ext = %ext_addr,
+                                "NAT detection done");
+                            // 开一个 yamux stream 给 server 上报（不和 control stream 冲突）
+                            let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
+                            if yamux_open_tx.send(oneshot_tx).await.is_err() {
+                                return;
+                            }
+                            match oneshot_rx.await {
+                                Ok(Ok(stream)) => {
+                                    let mut framed = FramedStream::new(stream);
+                                    let nat_resp = linkerd_protocol::XtcpNatTypeResponse {
+                                        proxy_name,
+                                        nat_type: nat_str,
+                                        external_addr: ext_addr,
+                                    };
+                                    let msg = Message {
+                                        session_id: 0,
+                                        payload: Some(Payload::XtcpNatResp(nat_resp)),
+                                    };
+                                    let _ = framed.send(&msg).await;
+                                }
+                                Ok(Err(e)) => warn!("yamux open for NAT report failed: {e}"),
+                                Err(_) => {}
+                            }
+                        }
+                        Err(e) => {
+                            warn!(proxy = %proxy_name, error = %e, "NAT detection failed");
+                        }
+                    }
+                });
             }
         }
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc};
 use tracing::{error, info, warn};
 
 use linkerd_config::server::ServerConfig;
@@ -27,8 +27,13 @@ use linkerd_proxy_http::{HttpRouteTableV2, RouteEntry};
 use linkerd_yamux::YamuxServerConnection;
 
 use linkerd_proxy_tcp::relay;
+use linkerd_proxy_xtcp::NatType;
 
 static SESSION_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+// ---- 全局 XTCP NAT registry (LazyLock) ----
+static XTCP_NAT_REGISTRY: std::sync::LazyLock<RwLock<HashMap<String, (String, String)>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// HTTP ingress 默认监听端口 (所有 HTTP proxy 共享)
 const DEFAULT_HTTP_INGRESS_PORT: u16 = 8080;
@@ -41,6 +46,10 @@ const DEFAULT_UDP_SESSION_TIMEOUT: u64 = 60;
 type OpenSender = mpsc::Sender<
     tokio::sync::oneshot::Sender<Result<linkerd_yamux::YamuxStream, yamux::ConnectionError>>,
 >;
+
+/// XTCP NAT 检测结果注册表
+/// key = "proxy_name:secret" → (nat_type, external_addr)
+pub type XtcpNatRegistry = Arc<RwLock<HashMap<String, (String, String)>>>;
 
 /// STCP/XTCP owner 注册条目
 #[derive(Clone)]
@@ -70,6 +79,7 @@ pub struct Server {
     stcp_registry: StcpRegistry,
     udp_registry: UdpProxyRegistry,
     dashboard: DashboardState,
+    shutdown: Arc<Notify>,
 }
 
 impl Server {
@@ -80,11 +90,16 @@ impl Server {
             stcp_registry: Arc::new(RwLock::new(HashMap::new())),
             udp_registry: Arc::new(RwLock::new(HashMap::new())),
             dashboard: DashboardState::new(),
+            shutdown: Arc::new(Notify::new()),
         }
     }
 
     pub fn dashboard_state(&self) -> DashboardState {
         self.dashboard.clone()
+    }
+
+    pub fn shutdown_signal(&self) -> Arc<Notify> {
+        self.shutdown.clone()
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
@@ -123,46 +138,66 @@ impl Server {
         let stcp_registry = self.stcp_registry.clone();
         let udp_registry = self.udp_registry.clone();
         let dashboard = self.dashboard.clone();
+        let shutdown = self.shutdown.clone();
 
         loop {
-            let (stream, peer) = listener.accept().await?;
-            info!("new connection from {peer}");
-
-            let token = token.clone();
-            let http_routes = http_routes.clone();
-            let stcp_registry = stcp_registry.clone();
-            let udp_registry = udp_registry.clone();
-            let dashboard = dashboard.clone();
-            let tls_acceptor = tls_acceptor.clone();
-
-            tokio::spawn(async move {
-                // TLS 握手（如果启用）
-                let yamux = if let Some(acceptor) = tls_acceptor {
-                    match acceptor.accept(stream).await {
-                        Ok(tls_stream) => YamuxServerConnection::new(tls_stream),
-                        Err(e) => {
-                            warn!("TLS handshake failed from {peer}: {e}");
-                            return;
-                        }
-                    }
-                } else {
-                    YamuxServerConnection::new(stream)
-                };
-
-                if let Err(e) = handle_session(
-                    yamux,
-                    token.as_deref(),
-                    Some(http_routes),
-                    Some(stcp_registry),
-                    Some(udp_registry),
-                    Some(dashboard),
-                )
-                .await
-                {
-                    warn!("session error from {peer}: {e}");
+            tokio::select! {
+                _ = shutdown.notified() => {
+                    info!("shutdown signal received, stopping accept loop");
+                    break;
                 }
-            });
+                accept_res = listener.accept() => {
+                    let (stream, peer) = match accept_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("accept error: {e}");
+                            continue;
+                        }
+                    };
+                    info!("new connection from {peer}");
+
+                    let token = token.clone();
+                    let http_routes = http_routes.clone();
+                    let stcp_registry = stcp_registry.clone();
+                    let udp_registry = udp_registry.clone();
+                    let dashboard = dashboard.clone();
+                    let tls_acceptor = tls_acceptor.clone();
+
+                    tokio::spawn(async move {
+                        let yamux = if let Some(acceptor) = tls_acceptor {
+                            match acceptor.accept(stream).await {
+                                Ok(tls_stream) => YamuxServerConnection::new(tls_stream),
+                                Err(e) => {
+                                    warn!("TLS handshake failed from {peer}: {e}");
+                                    return;
+                                }
+                            }
+                        } else {
+                            YamuxServerConnection::new(stream)
+                        };
+
+                        if let Err(e) = handle_session(
+                            yamux,
+                            token.as_deref(),
+                            Some(http_routes),
+                            Some(stcp_registry),
+                            Some(udp_registry),
+                            Some(dashboard),
+                        )
+                        .await
+                        {
+                            warn!("session error from {peer}: {e}");
+                        }
+                    });
+                }
+            }
         }
+
+        // Graceful shutdown: 等在途 session 自然退出，最多 30s
+        info!("waiting for existing sessions to close (30s timeout)...");
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        info!("graceful shutdown complete");
+        Ok(())
     }
 }
 
@@ -322,7 +357,33 @@ pub async fn handle_session(
                 }
             }
             Payload::XtcpBindReq(req) => {
-                // XTCP bind request（简化版走中继模式）
+                // XTCP bind request
+                // 1. 查找 owner
+                // 2. 如果 registry 里已有 owner 的 NAT 结果 → 用；否则走中继
+                // 3. 立刻回 visitor XtcpBindResp
+                let key = format!("{}:{}", req.target_proxy_name, req.secret_key);
+
+                // 回复 visitor — 先给中继地址，让它能连上
+                let bind_addr = format!("0.0.0.0:{DEFAULT_HTTP_INGRESS_PORT}");
+                let resp = Message {
+                    session_id,
+                    payload: Some(Payload::XtcpBindResp(
+                        linkerd_protocol::XtcpBindResponse {
+                            success: true,
+                            bind_addr,
+                            error: String::new(),
+                        },
+                    )),
+                };
+                let _ = framed.send(&resp).await;
+                let nat_info = XTCP_NAT_REGISTRY.read().await.get(&key).cloned();
+                info!(
+                    proxy = %req.target_proxy_name,
+                    xtcp_nat = ?nat_info,
+                    "xtcp bind accepted (relay fallback)"
+                );
+
+                // 同时启动中继数据流（复用 STCP relay）
                 if let Some(reg) = stcp_registry.clone() {
                     handle_stcp_visitor(
                         open_tx.clone(),
@@ -336,6 +397,21 @@ pub async fn handle_session(
                     )
                     .await;
                 }
+            }
+            Payload::XtcpNatResp(resp) => {
+                // Owner client 主动做 NAT 检测后上报结果
+                // 或者 server 通知 owner 做，owner 上报回来
+                let key = resp.proxy_name.clone();
+                XTCP_NAT_REGISTRY
+                    .write()
+                    .await
+                    .insert(key, (resp.nat_type.clone(), resp.external_addr.clone()));
+                info!(
+                    nat_type = %resp.nat_type,
+                    ext_addr = %resp.external_addr,
+                    "xtcp NAT detection stored for proxy={}",
+                    resp.proxy_name
+                );
             }
             Payload::CloseProxyReq(req) => {
                 let resp = Message {

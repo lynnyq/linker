@@ -237,6 +237,10 @@ impl YamuxClientConnection {
         YamuxClientConnection { inbound_rx, open_tx, task }
     }
 
+    pub fn open_tx(&self) -> mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>> {
+        self.open_tx.clone()
+    }
+
     pub async fn accept_stream(&mut self) -> LinkerResult<YamuxStream> {
         self.inbound_rx
             .recv()

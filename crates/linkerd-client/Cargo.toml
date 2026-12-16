@@ -16,6 +16,7 @@ linkerd-config = { path = "../linkerd-config" }
 linkerd-protocol = { path = "../linkerd-protocol" }
 linkerd-yamux = { path = "../linkerd-yamux" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
+linkerd-proxy-xtcp = { path = "../linkerd-proxy-xtcp" }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }

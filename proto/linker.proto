@@ -153,8 +153,9 @@ message XtcpNatTypeRequest {
 }
 
 message XtcpNatTypeResponse {
-  string nat_type = 1;
-  string external_addr = 2;
+  string proxy_name = 1;
+  string nat_type = 2;
+  string external_addr = 3;
 }
 
 message XtcpBindRequest {

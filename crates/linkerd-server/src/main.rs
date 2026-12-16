@@ -102,15 +102,26 @@ async fn main() -> anyhow::Result<()> {
         let cfg = cfg.clone();
         let state = dashboard_state.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                linkerd_dashboard::serve(&cfg.dashboard.addr, cfg.dashboard.port, state).await
+            let auth = cfg.dashboard.user.is_some();
+            if let Err(e) = linkerd_dashboard::serve(
+                &cfg.dashboard.addr,
+                cfg.dashboard.port,
+                state,
+                cfg.dashboard.user,
+                cfg.dashboard.password,
+            )
+            .await
             {
                 tracing::error!("dashboard error: {e}");
+            }
+            if auth {
+                tracing::info!("dashboard auth enabled");
             }
         });
     }
 
     // ---- Server main loop ----
+    let shutdown_signal = server.shutdown_signal();
     tokio::select! {
         res = server.run() => {
             if let Err(e) = res {
@@ -118,10 +129,12 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         _ = tokio::signal::ctrl_c() => {
-            info!("shutting down (Ctrl+C)");
+            info!("shutting down (Ctrl+C)...");
+            shutdown_signal.notify_waiters();
         }
     }
 
+    // 如果 Ctrl+C 触发了但 run() 还没返回（在 30s sleep），等它自然返回
     info!("bye");
     Ok(())
 }
