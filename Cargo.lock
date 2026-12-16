@@ -915,6 +915,7 @@ dependencies = [
  "linkerd-server",
  "linkerd-yamux",
  "metrics",
+ "rand",
  "tokio",
  "tracing",
  "yamux",

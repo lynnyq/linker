@@ -77,6 +77,7 @@ hmac = "0.12"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"
+rand = "0.9"
 
 # NAT traversal
 stun = "0.17"

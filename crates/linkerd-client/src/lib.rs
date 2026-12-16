@@ -19,6 +19,13 @@ use linkerd_protocol::{
 use linkerd_proxy_tcp::relay;
 use linkerd_yamux::{YamuxClientConnection, YamuxStream};
 
+/// 简单的 0..=n 抖动（用 thread_rng）
+fn rand_jitter_0_to_n(n: u64) -> u64 {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    rng.random_range(0..=n)
+}
+
 #[allow(dead_code)]
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 #[allow(dead_code)]
@@ -55,16 +62,34 @@ impl ClientSession {
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
+        // 手动指数退避: 1s → 2s → 4s → ... → 上限 60s + 随机抖动
+        let mut attempt: u32 = 0;
+        const MAX_WAIT_SECS: u64 = 60;
+
         loop {
             match self.connect_and_run().await {
                 Ok(_) => {
-                    info!("connection closed, reconnecting in 3s");
+                    info!("session ended cleanly, reconnecting...");
+                    attempt = 0; // 成功或 clean close → 重置
                 }
                 Err(e) => {
-                    error!("session error: {e}, reconnecting in 3s");
+                    error!("session error: {e}");
                 }
             }
-            sleep(Duration::from_secs(3)).await;
+
+            let base = (1u64 << attempt).min(MAX_WAIT_SECS);
+            // 加 0~50% 抖动
+            let jitter = base / 2;
+            let wait_secs = base + (rand_jitter_0_to_n(jitter));
+            let wait = Duration::from_secs(wait_secs.max(1));
+            attempt = attempt.saturating_add(1);
+
+            info!(
+                attempt,
+                wait_secs = wait.as_secs(),
+                "backoff: reconnecting in {wait:?}"
+            );
+            sleep(wait).await;
         }
     }
 

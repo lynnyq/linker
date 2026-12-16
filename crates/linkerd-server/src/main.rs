@@ -5,12 +5,58 @@
 use clap::Parser;
 use tracing::info;
 
+/// linkerd-server CLI
 #[derive(Debug, Parser)]
-#[command(name = "linkerd-server", version, about = "Linker server (frps replacement)")]
+#[command(
+    name = "linkerd-server",
+    version,
+    about = "Linker server (frps replacement) — 接受 client 连接，管理代理转发",
+    long_about = None
+)]
 struct Cli {
     /// 配置文件路径
     #[arg(short, long, default_value = "server.toml")]
     config: String,
+
+    /// 打印示例 server.toml 并退出
+    #[arg(long)]
+    gen_config: bool,
+
+    /// 只加载+验证配置，不启动服务
+    #[arg(long)]
+    dry_run: bool,
+}
+
+fn example_config() -> &'static str {
+    r#"# ============================================================
+# Linker Server 示例配置 (server.toml)
+# ============================================================
+
+[common]
+# 监听地址 (0.0.0.0 表示所有网卡)
+bind_addr = "0.0.0.0"
+# 控制端口 (client 连这个)
+bind_port = 7000
+# 鉴权 token，client 必须提供相同 token 才能握手
+token = "your-secret-token-here"
+# 开启 TLS 则强制 client 用 TLS 连接 (需配 cert_file + key_file)
+tls_only = false
+# cert_file = "cert.pem"
+# key_file = "key.pem"
+
+[dashboard]
+# Web Dashboard (可选)
+addr = "127.0.0.1"
+port = 7002
+# user = "admin"
+# password = "admin"
+
+[metrics]
+# Prometheus metrics (默认开启)
+enabled = true
+addr = "127.0.0.1"
+port = 7003
+"#
 }
 
 #[tokio::main]
@@ -18,9 +64,27 @@ async fn main() -> anyhow::Result<()> {
     linkerd_core::init_logging();
 
     let cli = Cli::parse();
-    info!(config = %cli.config, "starting linker server");
 
+    // ---- 生成示例配置 ----
+    if cli.gen_config {
+        println!("{}", example_config());
+        return Ok(());
+    }
+
+    info!(config = %cli.config, "loading configuration");
     let cfg = linkerd_config::load_server(&cli.config)?;
+    info!(
+        bind = %format!("{}:{}", cfg.common.bind_addr, cfg.common.bind_port),
+        dashboard = %format!("{}:{}", cfg.dashboard.addr, cfg.dashboard.port),
+        metrics = cfg.metrics.enabled,
+        "configuration loaded"
+    );
+
+    // ---- dry-run: 验证通过就退出 ----
+    if cli.dry_run {
+        info!("✅ config validated successfully (dry-run mode)");
+        return Ok(());
+    }
 
     if cfg.metrics.enabled {
         linkerd_core::init_metrics(&cfg.metrics.addr, cfg.metrics.port)?;
