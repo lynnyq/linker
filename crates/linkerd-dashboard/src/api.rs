@@ -1,4 +1,4 @@
-use axum::{extract::State, http::StatusCode, response::Json};
+use axum::{http::StatusCode, response::Json};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]

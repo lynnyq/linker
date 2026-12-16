@@ -26,18 +26,17 @@ async fn main() -> anyhow::Result<()> {
         linkerd_core::init_metrics(&cfg.metrics.addr, cfg.metrics.port)?;
     }
 
-    info!(
-        addr = %cfg.common.bind_addr,
-        port = cfg.common.bind_port,
-        "server ready"
-    );
-
-    // TODO: 真正启动 listener + accept loop + ClientSession 管理
-    // 见 docs/superpowers/specs/2026-12-15-linker-design.md §6.1
-
-    // 等待 Ctrl+C
-    let _ = tokio::signal::ctrl_c().await;
-    info!("shutting down");
+    let server = linkerd_server::Server::new(cfg);
+    tokio::select! {
+        res = server.run() => {
+            if let Err(e) = res {
+                tracing::error!("server error: {e}");
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("shutting down");
+        }
+    }
 
     Ok(())
 }

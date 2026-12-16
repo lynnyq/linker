@@ -29,11 +29,17 @@ async fn main() -> anyhow::Result<()> {
         "client ready"
     );
 
-    // TODO: 实现 ConnectionManager + yamux 连接 + 代理注册 + IncomingStreamHandler
-    // 见 docs/superpowers/specs/2026-12-15-linker-design.md §6.2
-
-    let _ = tokio::signal::ctrl_c().await;
-    info!("shutting down");
+    let session = linkerd_client::ClientSession::new(cfg);
+    tokio::select! {
+        res = session.run() => {
+            if let Err(e) = res {
+                tracing::error!("session ended: {e}");
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("shutting down");
+        }
+    }
 
     Ok(())
 }

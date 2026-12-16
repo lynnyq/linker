@@ -12,6 +12,12 @@ pub enum LinkerError {
     #[error("Protocol error: {0}")]
     Protocol(String),
 
+    #[error("Protobuf decode error: {0}")]
+    Prost(#[from] prost::DecodeError),
+
+    #[error("Protobuf encode error: {0}")]
+    ProstEncode(#[from] prost::EncodeError),
+
     #[error("Auth error: {0}")]
     Auth(String),
 

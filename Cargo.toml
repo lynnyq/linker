@@ -21,6 +21,12 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
+# workspace.dependencies 和各 crate 内部依赖里，有不少是 M2+ 计划内会用到的，
+# 当前还没引用。关闭 unused_* cargo lint，等用到时自然就绿了。
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+unused_dependencies = "allow"
+
 [workspace.dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }

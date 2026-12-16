@@ -13,5 +13,5 @@ path = "src/lib.rs"
 tokio = { workspace = true }
 yamux = { workspace = true }
 futures = { workspace = true }
-async-trait = { workspace = true }
+futures-io = "0.3"
 linkerd-core = { path = "../linkerd-core" }

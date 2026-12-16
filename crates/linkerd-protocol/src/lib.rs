@@ -1,8 +1,61 @@
-//! linkerd-protocol — 协议编解码
+//! linkerd-protocol — Protobuf 协议编解码
 //!
-//! 定义 server 和 client 之间通信的 Protobuf 消息，
-//! 提供 encode / decode 辅助函数。
+//! 消息定义在 `proto/linker.proto`，通过 prost-build 在编译时生成。
+//! 这里提供 encode / decode 辅助函数和信封封装。
 
-pub mod message;
+pub mod linker {
+    include!(concat!(env!("OUT_DIR"), "/linker.protocol.v1.rs"));
+}
 
-pub use message::Message;
+pub mod framed;
+
+pub use framed::FramedStream;
+pub use linker::*;
+
+use linkerd_core::LinkerResult;
+
+// Protocol header magic (4 bytes) + payload length (4 bytes)
+pub const PROTOCOL_MAGIC: &[u8; 4] = b"LNKR";
+
+/// 把任意 prost Message 编码为 [magic][u32 length][payload]
+pub fn encode<T: prost::Message>(msg: &T) -> LinkerResult<Vec<u8>> {
+    let bytes = msg.encode_to_vec();
+    let mut buf = Vec::with_capacity(8 + bytes.len());
+    buf.extend_from_slice(PROTOCOL_MAGIC);
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&bytes);
+    Ok(buf)
+}
+
+/// 从字节流中解码一个完整的 prost Message
+///
+/// 返回 (解码后的 message, 剩余未消费的字节)
+pub fn decode<T: prost::Message + Default>(buf: &[u8]) -> LinkerResult<Option<(T, &[u8])>> {
+    if buf.len() < 8 {
+        return Ok(None);
+    }
+    if &buf[..4] != PROTOCOL_MAGIC {
+        return Err(linkerd_core::LinkerError::Protocol("invalid protocol magic".into()));
+    }
+    let len = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    if buf.len() < 8 + len {
+        return Ok(None); // 数据不完整
+    }
+    let msg = T::decode(&buf[8..8 + len])?;
+    Ok(Some((msg, &buf[8 + len..])))
+}
+
+/// 一个简单的消息枚举，统一信封
+#[derive(Debug, Clone)]
+pub enum AnyMessage {
+    HandshakeRequest(HandshakeRequest),
+    HandshakeResponse(HandshakeResponse),
+    NewProxyRequest(NewProxyRequest),
+    NewProxyResponse(NewProxyResponse),
+    CloseProxyRequest(CloseProxyRequest),
+    CloseProxyResponse(CloseProxyResponse),
+    Heartbeat(Heartbeat),
+    HeartbeatAck(HeartbeatAck),
+    TcpProxyRequest(TcpProxyRequest),
+    TcpProxyResponse(TcpProxyResponse),
+}

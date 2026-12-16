@@ -40,15 +40,13 @@ mod tests {
 
     // Rust 1.100+: std::env::set_var 是 unsafe，因为多线程环境变量不可靠
     // 我们在单线程测试中安全使用
-    unsafe fn set_env(key: &str, val: &str) {
-        std::env::set_var(key, val);
+    fn set_env(key: &str, val: &str) {
+        unsafe { std::env::set_var(key, val) };
     }
 
     #[test]
     fn test_interpolate_found() {
-        unsafe {
-            set_env("TEST_VAR", "hello");
-        }
+        set_env("TEST_VAR", "hello");
         let result = interpolate("prefix_${TEST_VAR}_suffix");
         assert_eq!(result, "prefix_hello_suffix");
     }
@@ -67,10 +65,8 @@ mod tests {
 
     #[test]
     fn test_interpolate_multiple() {
-        unsafe {
-            set_env("A", "1");
-            set_env("B", "2");
-        }
+        set_env("A", "1");
+        set_env("B", "2");
         let result = interpolate("${A}_${B}");
         assert_eq!(result, "1_2");
     }
