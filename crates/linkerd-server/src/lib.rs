@@ -367,13 +367,11 @@ pub async fn handle_session(
                 let bind_addr = format!("0.0.0.0:{DEFAULT_HTTP_INGRESS_PORT}");
                 let resp = Message {
                     session_id,
-                    payload: Some(Payload::XtcpBindResp(
-                        linkerd_protocol::XtcpBindResponse {
-                            success: true,
-                            bind_addr,
-                            error: String::new(),
-                        },
-                    )),
+                    payload: Some(Payload::XtcpBindResp(linkerd_protocol::XtcpBindResponse {
+                        success: true,
+                        bind_addr,
+                        error: String::new(),
+                    })),
                 };
                 let _ = framed.send(&resp).await;
                 let nat_info = XTCP_NAT_REGISTRY.read().await.get(&key).cloned();

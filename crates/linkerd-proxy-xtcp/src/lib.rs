@@ -14,13 +14,13 @@ use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NatType {
-    Open,            // 无 NAT（公网 IP）
-    FullCone,        // 全锥形 NAT
-    RestrictedCone,  // 受限锥形 NAT
-    PortRestricted,  // 端口受限锥形 NAT
-    Symmetric,       // 对称 NAT
+    Open,           // 无 NAT（公网 IP）
+    FullCone,       // 全锥形 NAT
+    RestrictedCone, // 受限锥形 NAT
+    PortRestricted, // 端口受限锥形 NAT
+    Symmetric,      // 对称 NAT
     Unknown,
-    Blocked,         // UDP 被防火墙阻止
+    Blocked, // UDP 被防火墙阻止
 }
 
 impl NatType {
@@ -79,11 +79,7 @@ async fn probe_once(stun_addr: SocketAddr) -> Result<(NatType, String), XtcpErro
     // STUN binding request: 0x0001 (binding request)
     let binding_req = build_stun_binding_request();
 
-    let _ = tokio::time::timeout(
-        TIMEOUT,
-        socket.send_to(&binding_req, stun_addr),
-    )
-    .await;
+    let _ = tokio::time::timeout(TIMEOUT, socket.send_to(&binding_req, stun_addr)).await;
 
     let mut buf = [0u8; 1024];
     let (n, from) = match tokio::time::timeout(TIMEOUT, socket.recv_from(&mut buf)).await {

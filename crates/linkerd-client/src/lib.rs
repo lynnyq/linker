@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use linkerd_proxy_xtcp::{detect_nat_type, NatType};
+use linkerd_proxy_xtcp::{NatType, detect_nat_type};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};

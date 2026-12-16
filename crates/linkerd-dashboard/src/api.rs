@@ -30,7 +30,9 @@ async fn auth_middleware(
     next: middleware::Next,
 ) -> Response {
     // 没有配置 user/password → 跳过
-    let (Some(ref expected_user), Some(ref expected_pass)) = (state.user.as_ref(), state.password.as_ref()) else {
+    let (Some(ref expected_user), Some(ref expected_pass)) =
+        (state.user.as_ref(), state.password.as_ref())
+    else {
         return next.run(req).await;
     };
 
@@ -64,11 +66,7 @@ async fn auth_middleware(
     let u = parts.next().unwrap_or("");
     let p = parts.next().unwrap_or("");
 
-    if u == *expected_user && p == *expected_pass {
-        next.run(req).await
-    } else {
-        unauthorized()
-    }
+    if u == *expected_user && p == *expected_pass { next.run(req).await } else { unauthorized() }
 }
 
 fn unauthorized() -> Response {
