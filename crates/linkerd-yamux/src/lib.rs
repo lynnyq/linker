@@ -138,7 +138,7 @@ fn yamux_err(e: yamux::ConnectionError) -> LinkerError {
     LinkerError::Yamux(e.to_string())
 }
 
-type OpenResponse = Result<Stream, yamux::ConnectionError>;
+type OpenResponse = Result<YamuxStream, yamux::ConnectionError>;
 
 /// 通用 driver 构造：返回 (inbound_tx, open_tx, task)
 /// inbound_rx 交给外部接对方开的 stream；open_rx 交给 driver 响应开新 stream 请求
@@ -153,26 +153,26 @@ fn spawn_driver(
     let (open_tx, mut open_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<OpenResponse>>(64);
 
     let task = tokio::spawn(async move {
+        use futures::future::poll_fn;
         let mut conn = yamux_conn;
         loop {
-            use futures::future::poll_fn;
-
             tokio::select! {
                 // 1) 开 outbound stream 请求
                 Some(tx) = open_rx.recv() => {
-                    let res = poll_fn(|cx| conn.poll_new_outbound(cx)).await;
+                    let res = poll_fn(|cx| conn.poll_new_outbound(cx))
+                        .await
+                        .map(YamuxStream::new);
                     let _ = tx.send(res);
                 }
-                // 2) 持续 poll_next_inbound —— **关键**：这同时驱动底层 TCP IO！
-                // 没有这个 poll，yamux 的 frame 收发走不到 TCP
+                // 2) 持续 poll_next_inbound —— 同时驱动底层 TCP IO
                 result = poll_fn(|cx| conn.poll_next_inbound(cx)) => {
                     match result {
                         Some(Ok(stream)) => {
                             if inbound_tx.send(Ok(YamuxStream::new(stream))).await.is_err() {
-                                break; // receiver dropped
+                                break;
                             }
                         }
-                        None => break, // EOF
+                        None => break,
                         Some(Err(e)) => {
                             let _ = inbound_tx.send(Err(yamux_err(e))).await;
                             break;
@@ -224,7 +224,7 @@ impl YamuxServerConnection {
             .await
             .map_err(|_| LinkerError::Yamux("driver task dropped".into()))?
             .map_err(yamux_err)?;
-        Ok(YamuxStream::new(stream))
+        Ok(stream)
     }
 
     pub async fn close(self) {
@@ -265,7 +265,7 @@ impl YamuxClientConnection {
             .await
             .map_err(|_| LinkerError::Yamux("driver task dropped".into()))?
             .map_err(yamux_err)?;
-        Ok(YamuxStream::new(stream))
+        Ok(stream)
     }
 
     pub async fn close(self) {
@@ -281,4 +281,40 @@ pub fn server_from_stream(stream: TcpStream) -> YamuxServerConnection {
 
 pub fn client_from_stream(stream: TcpStream) -> YamuxClientConnection {
     YamuxClientConnection::new(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 最小验证：yamux **client open** ↔ server accept + 数据穿过
+    /// 注意：open_stream 后必须立即写数据到 stream，yamux 的 SYN frame 本身可能不触发
+    /// TCP READABLE 事件，stream 上的数据写入才能推动 yamux Connection 前进
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_client_open_server_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = YamuxServerConnection::new(stream);
+            server.accept_stream().await.unwrap()
+        });
+
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut client = YamuxClientConnection::new(client_tcp);
+
+        let mut c = client.open_stream().await.unwrap();
+        // 关键：open 后立即写数据触发 TCP READABLE，让 server 侧 yamux poll_next_inbound 前进
+        c.write_all(b"HELLO").await.unwrap();
+
+        let mut s = server_task.await.unwrap();
+        let mut buf = [0u8; 5];
+        let n =
+            tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"HELLO");
+    }
 }

@@ -1,24 +1,49 @@
 //! linkerd-client — 完整 session: 握手 + proxy 注册 + 心跳 + TCP proxy 处理
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
 use linkerd_config::client::ClientConfig;
 use linkerd_core::{LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
+use linkerd_protocol::message::Payload;
 use linkerd_protocol::{
-    HandshakeRequest, HandshakeResponse, NewProxyRequest, NewProxyResponse, TcpProxyRequest,
+    HandshakeRequest, HandshakeResponse, Heartbeat, Message, NewProxyRequest, TcpProxyRequest,
 };
 use linkerd_proxy_tcp::relay;
-use linkerd_yamux::YamuxClientConnection;
+use linkerd_yamux::{YamuxClientConnection, YamuxStream};
 
-#[allow(dead_code)] // M2 真正的心跳循环要用
+#[allow(dead_code)]
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 #[allow(dead_code)]
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// proxy 注册表：proxy_name → local_addr（从 config.proxies 建出来的）
+#[derive(Clone, Debug)]
+struct ProxyRegistry {
+    proxies: HashMap<String, String>, // proxy_name -> local_ip:port
+}
+
+impl ProxyRegistry {
+    fn from_config(config: &ClientConfig) -> Self {
+        let mut m = HashMap::new();
+        for p in &config.proxies {
+            let local = format!("{}:{}", p.local_ip, p.local_port);
+            m.insert(p.name.clone(), local);
+        }
+        ProxyRegistry { proxies: m }
+    }
+
+    fn get_local_addr(&self, name: &str) -> Option<&str> {
+        self.proxies.get(name).map(|s| s.as_str())
+    }
+}
 
 pub struct ClientSession {
     config: ClientConfig,
@@ -52,19 +77,30 @@ impl ClientSession {
             .map_err(|_| LinkerError::Connection("connect timeout".into()))??;
 
         let mut yamux = YamuxClientConnection::new(tcp);
-        let session_id = do_handshake(&mut yamux, &self.config).await?;
 
-        // ---- 注册所有 proxy ----
+        // 握手：返回 control stream（后续 proxy 注册 + 心跳都在上面走）
+        let (session_id, mut control) = do_handshake(&mut yamux, &self.config).await?;
+
+        let registry = ProxyRegistry::from_config(&self.config);
+
+        // ---- 注册所有 proxy（在 control stream 上发 Message） ----
         for proxy in &self.config.proxies {
             let reg_req = NewProxyRequest {
                 proxy_name: proxy.name.clone(),
                 proxy_type: proxy.proxy_type.clone(),
                 config: Default::default(),
             };
-            let control_stream = yamux.open_stream().await?;
-            let mut framed = FramedStream::new(control_stream);
-            framed.send(&reg_req).await?;
-            let resp: NewProxyResponse = framed.recv().await?;
+            let msg = Message { session_id, payload: Some(Payload::NewProxyReq(reg_req)) };
+            control.send(&msg).await?;
+
+            let resp_msg: Message = control.recv().await?;
+            let resp = match resp_msg.payload {
+                Some(Payload::NewProxyResp(r)) => r,
+                _ => {
+                    warn!("unexpected response payload, skipping proxy {}", proxy.name);
+                    continue;
+                }
+            };
             if resp.success {
                 info!(
                     proxy = %proxy.name,
@@ -79,14 +115,14 @@ impl ClientSession {
         info!(session_id, "all proxies registered; entering main loop");
 
         // ---- 主循环：心跳 + accept inbound stream + relay ----
-        run_main_loop(yamux, session_id).await
+        run_main_loop(yamux, control, session_id, Arc::new(registry)).await
     }
 }
 
 async fn do_handshake(
     yamux: &mut YamuxClientConnection,
     config: &ClientConfig,
-) -> LinkerResult<u32> {
+) -> LinkerResult<(u32, FramedStream<YamuxStream>)> {
     let control_stream = yamux.open_stream().await?;
     let mut framed = FramedStream::new(control_stream);
 
@@ -103,48 +139,115 @@ async fn do_handshake(
         return Err(LinkerError::Auth(resp.error));
     }
     info!(session_id = resp.session_id, "handshake ok");
-    Ok(resp.session_id)
+    Ok((resp.session_id, framed))
 }
 
-async fn run_main_loop(mut yamux: YamuxClientConnection, _session_id: u32) -> LinkerResult<()> {
+/// 主循环：心跳 + accept inbound stream（server 开的 proxy stream）
+///
+/// 设计：用两个独立 task：
+///   - heartbeat task: 定时在 control stream 上发 Message{Heartbeat}
+///   - accept task:    等 yamux.accept_stream() → 处理 inbound proxy stream
+///
+/// 这里为了简单，心跳 sender 和 control stream 在同一个 task 里通过 mpsc 转发。
+async fn run_main_loop(
+    mut yamux: YamuxClientConnection,
+    mut control: FramedStream<YamuxStream>,
+    session_id: u32,
+    registry: Arc<ProxyRegistry>,
+) -> LinkerResult<()> {
+    // channel: heartbeat / close 信号 → 主循环处理
+    let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel::<()>(1);
+
+    // 心跳 task
+    let hb_task = tokio::spawn({
+        let heartbeat_tx = heartbeat_tx.clone();
+        async move {
+            loop {
+                sleep(HEARTBEAT_INTERVAL).await;
+                if heartbeat_tx.send(()).await.is_err() {
+                    break; // receiver 挂了，退出
+                }
+            }
+        }
+    });
+
     loop {
         tokio::select! {
-            // 接受 server 开的 inbound stream（有外部连接进来了）
+            // 心跳 tick：在 control stream 上发 Message{Heartbeat}
+            _ = heartbeat_rx.recv() => {
+                let hb = Message {
+                    session_id,
+                    payload: Some(Payload::Heartbeat(Heartbeat {
+                        timestamp: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    })),
+                };
+                if let Err(e) = control.send(&hb).await {
+                    warn!("heartbeat send failed: {e}");
+                    break;
+                }
+                // 等 ack（短暂超时，避免阻塞）
+                let _ = timeout(HEARTBEAT_TIMEOUT, async {
+                    let _ack: Result<Message, _> = control.recv().await;
+                }).await;
+            }
+
+            // 接受 server 开的 inbound proxy stream
             stream = yamux.accept_stream() => {
                 match stream {
                     Ok(stream) => {
-                        // 在新 task 里处理，让主循环继续 accept
+                        let registry = Arc::clone(&registry);
                         tokio::spawn(async move {
-                            if let Err(e) = handle_inbound_proxy_stream(stream).await {
+                            if let Err(e) = handle_inbound_proxy_stream(stream, registry).await {
                                 warn!("inbound proxy handler error: {e}");
                             }
                         });
                     }
                     Err(e) => {
                         warn!("yamux accept_stream closed: {e}");
-                        return Err(LinkerError::Connection("yamux closed".into()));
+                        break;
                     }
                 }
             }
-            // 定时心跳 —— 目前简化：只发不等回（完整心跳循环待 M2.5 实现）
-            _ = sleep(HEARTBEAT_INTERVAL) => {
-                // TODO: 发 Heartbeat 到 control stream，不回 90s 重连
-                // 暂时留空，简化主循环逻辑
-            }
         }
     }
+
+    hb_task.abort();
+    Ok(())
 }
 
-/// 处理 server 开的 proxy stream：读 TcpProxyRequest → connect local → relay
-async fn handle_inbound_proxy_stream(stream: linkerd_yamux::YamuxStream) -> LinkerResult<()> {
+/// 处理 server 开的 proxy stream：
+/// 1. 读 Message{payload: TcpReq}（FramedStream）
+/// 2. 根据 req.target_proxy_name 从 registry 找 local_addr
+/// 3. connect local → relay
+async fn handle_inbound_proxy_stream(
+    stream: YamuxStream,
+    registry: Arc<ProxyRegistry>,
+) -> LinkerResult<()> {
     let mut framed = FramedStream::new(stream);
-    let req: TcpProxyRequest = framed.recv().await?;
-    info!(proxy = %req.target_proxy_name, "inbound proxy request");
+    let msg: Message = framed.recv().await?;
 
-    // TODO: 从 proxy registry 找到 local_ip:port 去 connect
-    // 暂时硬编码 127.0.0.1 —— M2 完整实现时会注入 registry
-    let local_addr = "127.0.0.1:8080";
-    let local = match TcpStream::connect(local_addr).await {
+    let req: TcpProxyRequest = match msg.payload {
+        Some(Payload::TcpReq(r)) => r,
+        other => {
+            warn!(kind = ?other, "inbound stream has non-TcpReq payload");
+            return Ok(());
+        }
+    };
+
+    let local_addr = match registry.get_local_addr(&req.target_proxy_name) {
+        Some(a) => a.to_string(),
+        None => {
+            warn!(proxy = %req.target_proxy_name, "proxy not in registry, skipping");
+            return Ok(());
+        }
+    };
+
+    info!(proxy = %req.target_proxy_name, local = %local_addr, "connecting local backend");
+
+    let local = match TcpStream::connect(&local_addr).await {
         Ok(s) => s,
         Err(e) => {
             warn!("connect local {local_addr} failed: {e}");
@@ -163,8 +266,7 @@ async fn handle_inbound_proxy_stream(stream: linkerd_yamux::YamuxStream) -> Link
 mod tests {
     use super::*;
     use linkerd_config::client::Common;
-    use linkerd_protocol::message::Payload;
-    use linkerd_protocol::{HandshakeRequest, Heartbeat, Message};
+    use linkerd_protocol::{HandshakeRequest, Heartbeat};
     use linkerd_yamux::{YamuxClientConnection, YamuxServerConnection};
 
     #[tokio::test]
@@ -199,7 +301,7 @@ mod tests {
         let resp: HandshakeResponse = framed.recv().await.unwrap();
         assert!(resp.error.is_empty());
 
-        // 心跳
+        // 心跳 —— 用 Message envelope
         framed
             .send(&Message {
                 session_id: resp.session_id,

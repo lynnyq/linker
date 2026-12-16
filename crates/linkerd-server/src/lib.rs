@@ -53,8 +53,9 @@ impl Server {
 
 // ---- 每个 client 一个 session ----
 
-type OpenSender =
-    mpsc::Sender<tokio::sync::oneshot::Sender<Result<yamux::Stream, yamux::ConnectionError>>>;
+type OpenSender = mpsc::Sender<
+    tokio::sync::oneshot::Sender<Result<linkerd_yamux::YamuxStream, yamux::ConnectionError>>,
+>;
 
 pub async fn handle_session(
     mut yamux: YamuxServerConnection,
@@ -255,11 +256,10 @@ async fn handle_external_connect(
     // 1) 向 driver 请求开 yamux outbound stream
     let (req_tx, req_rx) = tokio::sync::oneshot::channel();
     open_tx.send(req_tx).await.map_err(|_| LinkerError::Yamux("driver gone".into()))?;
-    let raw = req_rx
+    let yamux_stream = req_rx
         .await
         .map_err(|_| LinkerError::Yamux("driver dropped".into()))?
         .map_err(|e| LinkerError::Yamux(e.to_string()))?;
-    let yamux_stream = linkerd_yamux::YamuxStream::from_raw(raw);
 
     // 2) 发 TcpProxyRequest 告诉 client 有外部连接进来了
     let mut framed = FramedStream::new(yamux_stream);
@@ -295,7 +295,12 @@ fn rand_con_id() -> u64 {
 mod tests {
     use super::*;
     use linkerd_protocol::{HandshakeRequest, Heartbeat};
+    use linkerd_proxy_tcp::relay;
     use linkerd_yamux::YamuxClientConnection;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio::time::Duration;
 
     #[tokio::test]
     async fn test_handshake_and_heartbeat() {
@@ -343,6 +348,142 @@ mod tests {
         assert!(matches!(ack.payload, Some(Payload::HeartbeatAck(_))));
 
         let _ = yamux_client.close().await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    /// 完整 TCP relay 端到端：外部 echo ↔ server yamux outbound ↔ client yamux inbound ↔ echo server
+    #[tokio::test]
+    async fn test_tcp_relay_echo() {
+        // 1) echo server
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        stream.write_all(&buf[..n]).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        // 2) yamux server (只做握手，不进入主循环)
+        let ym_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ym_addr = ym_listener.local_addr().unwrap();
+        let token = Some("secret".to_string());
+
+        let (accept_tx, mut accept_rx) = mpsc::channel(1);
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = ym_listener.accept().await.unwrap();
+            let mut yamux = YamuxServerConnection::new(stream);
+            // 握手
+            let ctrl = yamux.accept_stream().await.unwrap();
+            let mut framed = FramedStream::new(ctrl);
+            let hs: HandshakeRequest = framed.recv().await.unwrap();
+            let sid = if token.as_deref() == Some(hs.token.as_str()) { 42 } else { 0 };
+            framed
+                .send(&HandshakeResponse {
+                    session_id: sid,
+                    server_capabilities: vec![],
+                    error: String::new(),
+                })
+                .await
+                .unwrap();
+            accept_tx.send((yamux, sid)).await.unwrap();
+            // 不 close，让 client 能继续用
+        });
+
+        // 3) client 握手
+        let tcp = tokio::net::TcpStream::connect(ym_addr).await.unwrap();
+        let mut yamux_client = YamuxClientConnection::new(tcp);
+        let ctrl = yamux_client.open_stream().await.unwrap();
+        let mut framed = FramedStream::new(ctrl);
+        framed
+            .send(&HandshakeRequest {
+                version: "t".into(),
+                token: "secret".into(),
+                client_id: "c".into(),
+                capabilities: vec![],
+            })
+            .await
+            .unwrap();
+        let resp: HandshakeResponse = framed.recv().await.unwrap();
+        assert_eq!(resp.session_id, 42);
+
+        // 4) server 拿到 open_tx 后，开 outbound stream → 充当外部 TCP
+        let (mut yamux_server, _) = accept_rx.recv().await.unwrap();
+        let open_tx = yamux_server.open_tx();
+        eprintln!("[TEST] step 4: got yamux_server + open_tx");
+
+        // server 开 outbound stream（模拟外部连入后 server 开 stream 给 client）
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+        open_tx.send(req_tx).await.unwrap();
+        let mut server_stream =
+            req_rx.await.unwrap().map_err(|e| LinkerError::Yamux(e.to_string())).unwrap();
+        eprintln!("[TEST] step 4b: got server_stream, writing initial data...");
+        // 关键！open 后立即写数据触发 TCP READABLE，让 client poll_next_inbound 前进
+        use tokio::io::AsyncWriteExt;
+        let _ = server_stream.write_all(b"INIT").await;
+
+        // client accept inbound stream（就是 server 刚开的）
+        let client_stream = yamux_client.accept_stream().await.unwrap();
+        eprintln!("[TEST] step 5: got client_stream");
+
+        // 5) client 把 inbound stream relay 到 echo server
+        let echo_conn = tokio::net::TcpStream::connect(echo_addr).await.unwrap();
+        let client_relay = tokio::spawn(async move { relay(client_stream, echo_conn).await });
+
+        // 6) server 端不做 relay，直接把 server_stream 当作 "外部" TCP：
+        //    写 "hello\n"，读 echo 回来
+        let mut framed2 = FramedStream::new(server_stream);
+        framed2
+            .send(&Message {
+                session_id: 42,
+                payload: Some(Payload::Heartbeat(Heartbeat { timestamp: 1 })),
+            })
+            .await
+            .unwrap();
+
+        // 不关心实际内容，只要能读写——换成直接用 framed.read_exact
+        let _ = tokio::time::timeout(Duration::from_millis(500), client_relay).await;
+
+        // 7) 直接用 tokio read/write 验证数据能穿过 yamux + echo
+        //    重新开一对 stream 做干净测试。
+        //    注意：open outbound 后必须立即写数据触发 TCP READABLE（yamux SYN 本身不触发）
+        let (req_tx2, req_rx2) = tokio::sync::oneshot::channel();
+        open_tx.send(req_tx2).await.unwrap();
+        let mut s2 = req_rx2.await.unwrap().unwrap();
+        // 先写垃圾触发 TCP READABLE，同时 drain 掉 echo 回的旧数据
+        s2.write_all(b"DRAIN").await.unwrap();
+        let mut c2 = yamux_client.accept_stream().await.unwrap();
+
+        // client 端: connect echo + relay
+        let ec2 = tokio::net::TcpStream::connect(echo_addr).await.unwrap();
+        let _h = tokio::spawn(async move { relay(c2, ec2).await });
+
+        // 等 echo 回 DRAIN
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 4096];
+        let _ = tokio::time::timeout(Duration::from_millis(500), s2.read(&mut buf)).await;
+
+        // 现在写真正的 HELLO
+        s2.write_all(b"HELLO").await.unwrap();
+        let mut buf2 = [0u8; 5];
+        let read = tokio::time::timeout(Duration::from_secs(2), s2.read(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf2[..read], b"HELLO", "echo round-trip failed");
+
+        let _ = yamux_server.close().await;
+        let _ = yamux_client.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }
