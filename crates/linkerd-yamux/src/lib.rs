@@ -2,11 +2,14 @@
 //!
 //! yamux 0.13 的 Connection 不是 Future，**必须被持续 poll 才能驱动底层 IO**。
 //! 本 crate 的核心设计：每个 Connection spawn 一个后台 IO driver task，
-//! 不断 poll Connection（poll_next_inbound / poll_new_outbound 都会驱动 IO），
-//! 主逻辑通过 channel 拿到 Stream，读写自然被后台 task 驱动。
+//! 通过 `tokio::select!` 同时 poll `poll_next_inbound` + 响应 open 请求，
+//! 确保 Connection 底层 TCP 被持续驱动。
+//!
+//! Server / Client 结构对称：
+//!   - `accept_stream()` — 等对方开的 inbound stream（通过 driver task 内部 poll_next_inbound 驱动 IO）
+//!   - `open_stream()`   — 自己开 outbound stream（通过 driver task 内部 poll_new_outbound 驱动 IO）
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures::io::{AsyncRead, AsyncWrite};
@@ -76,6 +79,13 @@ impl YamuxStream {
     fn new(inner: Stream) -> Self {
         YamuxStream { inner }
     }
+
+    /// 把 driver 产出的裸 yamux::Stream 包装成 Tokio-compatible YamuxStream。
+    /// 外部 crate 通过 open_tx 请求 outbound stream 时会拿到裸 Stream，
+    /// 用这个函数包一层即可塞进 FramedStream 或 relay。
+    pub fn from_raw(inner: Stream) -> Self {
+        YamuxStream { inner }
+    }
 }
 
 impl TokioAsyncRead for YamuxStream {
@@ -128,109 +138,85 @@ fn yamux_err(e: yamux::ConnectionError) -> LinkerError {
     LinkerError::Yamux(e.to_string())
 }
 
+type OpenResponse = Result<Stream, yamux::ConnectionError>;
+
+/// 通用 driver 构造：返回 (inbound_tx, open_tx, task)
+/// inbound_rx 交给外部接对方开的 stream；open_rx 交给 driver 响应开新 stream 请求
+fn spawn_driver(
+    yamux_conn: Connection<TokioIo<TcpStream>>,
+) -> (
+    mpsc::Receiver<LinkerResult<YamuxStream>>,
+    mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (inbound_tx, inbound_rx) = mpsc::channel(64);
+    let (open_tx, mut open_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<OpenResponse>>(64);
+
+    let task = tokio::spawn(async move {
+        let mut conn = yamux_conn;
+        loop {
+            use futures::future::poll_fn;
+
+            tokio::select! {
+                // 1) 开 outbound stream 请求
+                Some(tx) = open_rx.recv() => {
+                    let res = poll_fn(|cx| conn.poll_new_outbound(cx)).await;
+                    let _ = tx.send(res);
+                }
+                // 2) 持续 poll_next_inbound —— **关键**：这同时驱动底层 TCP IO！
+                // 没有这个 poll，yamux 的 frame 收发走不到 TCP
+                result = poll_fn(|cx| conn.poll_next_inbound(cx)) => {
+                    match result {
+                        Some(Ok(stream)) => {
+                            if inbound_tx.send(Ok(YamuxStream::new(stream))).await.is_err() {
+                                break; // receiver dropped
+                            }
+                        }
+                        None => break, // EOF
+                        Some(Err(e)) => {
+                            let _ = inbound_tx.send(Err(yamux_err(e))).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    (inbound_rx, open_tx, task)
+}
+
 // ================================================================
-// Server: 后台 IO driver + channel 交付 inbound streams
+// Server — 对称 Client：既能 accept 也能 open
 // ================================================================
 
 pub struct YamuxServerConnection {
-    stream_rx: mpsc::Receiver<LinkerResult<YamuxStream>>,
+    inbound_rx: mpsc::Receiver<LinkerResult<YamuxStream>>,
+    open_tx: mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl YamuxServerConnection {
     pub fn new(stream: TcpStream) -> Self {
         let yamux_conn = Connection::new(TokioIo::new(stream), default_config(), Mode::Server);
-        let (stream_tx, stream_rx) = mpsc::channel(64);
-
-        let task = tokio::spawn(async move {
-            // 后台持续 poll poll_next_inbound —— 这同时驱动了底层 IO
-            let mut conn = yamux_conn;
-            loop {
-                use futures::future::poll_fn;
-                // poll_next_inbound: Poll<Option<Result<Stream, ConnectionError>>>
-                match poll_fn(|cx| conn.poll_next_inbound(cx)).await {
-                    Some(Ok(stream)) => {
-                        if stream_tx.send(Ok(YamuxStream::new(stream))).await.is_err() {
-                            break; // receiver dropped
-                        }
-                    }
-                    None => {
-                        // Connection closed (EOF)
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        let _ = stream_tx.send(Err(yamux_err(e))).await;
-                        break;
-                    }
-                }
-            }
-        });
-
-        YamuxServerConnection { stream_rx, task }
+        let (inbound_rx, open_tx, task) = spawn_driver(yamux_conn);
+        YamuxServerConnection { inbound_rx, open_tx, task }
     }
 
-    /// 等一个新的 inbound yamux stream（client 开的）
+    /// clone open sender — 外部 task (如 listener) 可以用它开 yamux outbound stream
+    pub fn open_tx(&self) -> mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>> {
+        self.open_tx.clone()
+    }
+
+    /// 等对方开的 inbound yamux stream
     pub async fn accept_stream(&mut self) -> LinkerResult<YamuxStream> {
-        self.stream_rx.recv().await.ok_or_else(|| LinkerError::Yamux("connection closed".into()))?
+        self.inbound_rx
+            .recv()
+            .await
+            .ok_or_else(|| LinkerError::Yamux("connection closed".into()))?
     }
 
-    pub async fn close(self) {
-        // stream_rx drop -> channel closed -> driver task exits
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.task).await;
-    }
-}
-
-// ================================================================
-// Client: 后台 IO driver —— 同时 poll Connection + 响应 open 请求
-// ================================================================
-
-type OpenResponse = Result<Stream, yamux::ConnectionError>;
-
-pub struct YamuxClientConnection {
-    open_tx: mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl YamuxClientConnection {
-    pub fn new(stream: TcpStream) -> Self {
-        let yamux_conn = Connection::new(TokioIo::new(stream), default_config(), Mode::Client);
-        let (open_tx, mut open_rx) =
-            mpsc::channel::<tokio::sync::oneshot::Sender<OpenResponse>>(64);
-
-        let task = tokio::spawn(async move {
-            let mut conn = yamux_conn;
-
-            loop {
-                use futures::future::poll_fn;
-
-                tokio::select! {
-                    // open 请求
-                    Some(tx) = open_rx.recv() => {
-                        let res = poll_fn(|cx| conn.poll_new_outbound(cx)).await;
-                        let _ = tx.send(res);
-                    }
-                    // 持续 poll_next_inbound —— 关键：这同时驱动了底层 IO！
-                    // client 端虽然不常用 inbound stream，但必须 poll Connection
-                    // 才能让 yamux 的 frame 收发走到底层 TCP
-                    result = poll_fn(|cx| conn.poll_next_inbound(cx)) => {
-                        // result: Option<Result<Stream, ConnectionError>>
-                        match result {
-                            Some(Ok(_stream)) => {
-                                // server 端发来的 inbound stream，暂存或忽略
-                                // （M2 TCP proxy 会用到）
-                            }
-                            None => break, // connection closed (EOF)
-                            Some(Err(_)) => break,
-                        }
-                    }
-                }
-            }
-        });
-
-        YamuxClientConnection { open_tx, task }
-    }
-
-    /// 开一个新的 outbound stream（给 server 用）
+    /// 自己开 outbound yamux stream（yamux server 模式下也能用）
     pub async fn open_stream(&mut self) -> LinkerResult<YamuxStream> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.open_tx.send(tx).await.map_err(|_| LinkerError::Yamux("driver task gone".into()))?;
@@ -242,7 +228,47 @@ impl YamuxClientConnection {
     }
 
     pub async fn close(self) {
-        // open_tx drop -> channel closed -> driver task exits
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.task).await;
+    }
+}
+
+// ================================================================
+// Client — 对称 Server
+// ================================================================
+
+pub struct YamuxClientConnection {
+    inbound_rx: mpsc::Receiver<LinkerResult<YamuxStream>>,
+    open_tx: mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl YamuxClientConnection {
+    pub fn new(stream: TcpStream) -> Self {
+        let yamux_conn = Connection::new(TokioIo::new(stream), default_config(), Mode::Client);
+        let (inbound_rx, open_tx, task) = spawn_driver(yamux_conn);
+        YamuxClientConnection { inbound_rx, open_tx, task }
+    }
+
+    /// 等对方（server）开的 inbound yamux stream —— TCP proxy 场景会用到
+    pub async fn accept_stream(&mut self) -> LinkerResult<YamuxStream> {
+        self.inbound_rx
+            .recv()
+            .await
+            .ok_or_else(|| LinkerError::Yamux("connection closed".into()))?
+    }
+
+    /// 自己开 outbound yamux stream
+    pub async fn open_stream(&mut self) -> LinkerResult<YamuxStream> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.open_tx.send(tx).await.map_err(|_| LinkerError::Yamux("driver task gone".into()))?;
+        let stream = rx
+            .await
+            .map_err(|_| LinkerError::Yamux("driver task dropped".into()))?
+            .map_err(yamux_err)?;
+        Ok(YamuxStream::new(stream))
+    }
+
+    pub async fn close(self) {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.task).await;
     }
 }

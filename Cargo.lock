@@ -911,10 +911,13 @@ dependencies = [
  "linkerd-config",
  "linkerd-core",
  "linkerd-protocol",
+ "linkerd-proxy-tcp",
+ "linkerd-server",
  "linkerd-yamux",
  "metrics",
  "tokio",
  "tracing",
+ "yamux",
 ]
 
 [[package]]
@@ -1022,10 +1025,12 @@ dependencies = [
  "linkerd-core",
  "linkerd-dashboard",
  "linkerd-protocol",
+ "linkerd-proxy-tcp",
  "linkerd-yamux",
  "metrics",
  "tokio",
  "tracing",
+ "yamux",
 ]
 
 [[package]]

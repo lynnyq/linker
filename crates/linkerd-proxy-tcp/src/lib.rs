@@ -1,11 +1,10 @@
 //! linkerd-proxy-tcp — TCP 代理实现
 //!
-//! 最简单的代理类型，在 server 端监听端口转发到 client 端本地服务。
-//!
 //! 数据流:
 //! 外部用户 ──▶ Server:public_port ──▶ yamux stream ──▶ Client ──▶ local_port
 
 use linkerd_core::LinkerResult;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 pub struct TcpProxyConfig {
     pub name: String,
@@ -26,14 +25,22 @@ impl TcpProxyConfig {
     }
 }
 
-/// 双向数据转发（占位实现）
-///
-/// 正式实现: 用 `tokio::io::copy_bidirectional` 做双向 copy，
-/// 加上 bytes in/out metrics。
-pub async fn relay(
-    mut _a: tokio::net::TcpStream,
-    mut _b: tokio::net::TcpStream,
-) -> LinkerResult<u64> {
-    // TODO: tokio::io::copy_bidirectional(&mut a, &mut b).await
-    Ok(0)
+/// 双向数据转发：a ↔ b，返回 (a→b bytes, b→a bytes)
+pub async fn relay<A, B>(mut a: A, mut b: B) -> LinkerResult<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_read, mut a_write) = tokio::io::split(&mut a);
+    let (mut b_read, mut b_write) = tokio::io::split(&mut b);
+
+    let (ab, ba) = tokio::join!(
+        tokio::io::copy(&mut a_read, &mut b_write),
+        tokio::io::copy(&mut b_read, &mut a_write),
+    );
+
+    let _ = a_write.shutdown().await;
+    let _ = b_write.shutdown().await;
+
+    Ok((ab?, ba?))
 }

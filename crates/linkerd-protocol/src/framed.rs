@@ -27,6 +27,11 @@ impl<S> FramedStream<S> {
     pub fn inner_mut(&mut self) -> &mut S {
         &mut self.inner
     }
+
+    /// 拿走底层 stream（丢弃累积的缓冲数据）
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
 }
 
 impl<S: AsyncWrite + Unpin> FramedStream<S> {

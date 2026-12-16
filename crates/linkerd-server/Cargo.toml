@@ -15,12 +15,14 @@ linkerd-core = { path = "../linkerd-core" }
 linkerd-config = { path = "../linkerd-config" }
 linkerd-protocol = { path = "../linkerd-protocol" }
 linkerd-yamux = { path = "../linkerd-yamux" }
+linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 linkerd-dashboard = { path = "../linkerd-dashboard", optional = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 anyhow = { workspace = true }
+yamux = "0.13"
 
 [features]
 default = []

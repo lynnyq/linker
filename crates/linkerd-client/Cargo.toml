@@ -15,8 +15,13 @@ linkerd-core = { path = "../linkerd-core" }
 linkerd-config = { path = "../linkerd-config" }
 linkerd-protocol = { path = "../linkerd-protocol" }
 linkerd-yamux = { path = "../linkerd-yamux" }
+linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 anyhow = { workspace = true }
+
+[dev-dependencies]
+linkerd-server = { path = "../linkerd-server" }
+yamux = "0.13"
