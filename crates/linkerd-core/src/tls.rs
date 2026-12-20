@@ -17,13 +17,7 @@ pub type TlsAcceptor = tokio_rustls::TlsAcceptor;
 pub type TlsConnector = tokio_rustls::TlsConnector;
 
 fn default_provider() -> LinkerResult<Arc<CryptoProvider>> {
-    if CryptoProvider::get_default().is_none() {
-        CryptoProvider::install_default(aws_lc_rs::default_provider())
-            .map_err(|_| LinkerError::Tls("failed to install default CryptoProvider".into()))?;
-    }
-    CryptoProvider::get_default()
-        .cloned()
-        .ok_or_else(|| LinkerError::Tls("no default CryptoProvider available".into()))
+    Ok(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
 }
 
 // ---- Server TLS Acceptor ----
