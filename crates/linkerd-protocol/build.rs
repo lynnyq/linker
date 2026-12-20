@@ -16,8 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("cargo:warning=using {}", v);
         }
         _ => {
-            let hint = format!(
-r#"
+            let hint = r#"
 ════════════════════════════════════════════════════════════
   protoc 未找到！linkerd-protocol 的 build.rs 需要 protoc 来编译 proto/linker.proto。
   请在编译前安装：
@@ -45,7 +44,7 @@ r#"
   │  验证: protoc --version                                    │
   └────────────────────────────────────────────────────────────┘
 "#
-            );
+            .to_string();
             eprintln!("{}", hint);
             return Err("protoc not found — see hints above".into());
         }

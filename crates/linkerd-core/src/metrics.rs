@@ -10,8 +10,6 @@ pub fn init_metrics(addr: &str, port: u16) -> anyhow::Result<()> {
 
 /// 定义的 metrics 名称常量
 pub mod names {
-    pub const PROXY_BYTES_TOTAL: &str = "linkerd_proxy_bytes_total";
-    pub const PROXY_CONNECTIONS_ACTIVE: &str = "linkerd_proxy_connections_active";
     pub const SERVER_CLIENTS_CONNECTED: &str = "linkerd_server_clients_connected";
     pub const HANDSHAKE_ERRORS_TOTAL: &str = "linkerd_handshake_errors_total";
     pub const RECONNECT_ATTEMPTS_TOTAL: &str = "linkerd_reconnect_attempts_total";

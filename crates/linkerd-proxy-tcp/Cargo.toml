@@ -14,3 +14,6 @@ linkerd-core = { path = "../linkerd-core" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
+
+[lints]
+workspace = true

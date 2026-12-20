@@ -12,6 +12,7 @@ members = [
     "crates/linkerd-proxy-http",
     "crates/linkerd-proxy-stcp",
     "crates/linkerd-proxy-xtcp",
+    "crates/linkerd-proxy-socks",
     "crates/linkerd-dashboard",
 ]
 

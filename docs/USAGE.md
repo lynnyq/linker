@@ -1,6 +1,6 @@
 # Linker 用户使用指南
 
-> frp 替代品 · Rust 编写 · yamux 多路复用 · 支持 TCP / UDP / HTTP / STCP / XTCP 五种代理
+> frp 替代品 · Rust 编写 · yamux 多路复用 · 支持 TCP / UDP / HTTP / STCP / XTCP / SOCKS5 六种代理
 
 ---
 
@@ -15,12 +15,13 @@
 7. [UDP 代理](#7-udp-代理)
 8. [STCP 代理（Secret TCP）](#8-stcp-代理secret-tcp)
 9. [XTCP 代理（P2P 穿透）](#9-xtcp-代理p2p-穿透)
-10. [TLS / mTLS 加密](#10-tls--mtls-加密)
-11. [Dashboard & Metrics](#11-dashboard--metrics)
-12. [环境变量与 .env](#12-环境变量与-env)
-13. [CLI 命令速查](#13-cli-命令速查)
-14. [故障排查](#14-故障排查)
-15. [协议类型对比](#15-协议类型对比)
+10. [SOCKS5 出站代理](#10-socks5-出站代理)
+11. [TLS / mTLS 加密](#11-tls--mtls-加密)
+12. [Dashboard & Metrics](#12-dashboard--metrics)
+13. [环境变量与 .env](#13-环境变量与-env)
+14. [CLI 命令速查](#14-cli-命令速查)
+15. [故障排查](#15-故障排查)
+16. [协议类型对比](#16-协议类型对比)
 
 ---
 
@@ -305,7 +306,7 @@ secret_key = "camera-secret-key"
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `name` | string | ✅ | 代理唯一名称 |
-| `type` | string | ✅ | `"tcp"` / `"http"` / `"udp"` / `"stcp"` / `"xtcp"` |
+| `type` | string | ✅ | `"tcp"` / `"http"` / `"udp"` / `"stcp"` / `"xtcp"` / `"socks"` |
 | `local_ip` | string | ✅ | 本地 backend 地址，默认 `"127.0.0.1"` |
 | `local_port` | u16 | ✅ | 本地 backend 端口 |
 | `remote_port` | u16 | 可选 | server 上监听的端口（TCP/UDP） |
@@ -746,7 +747,124 @@ const DEFAULT_STUN_SERVERS: &[&str] = &[
 
 ---
 
-## 10. TLS / mTLS 加密
+## 10. SOCKS5 出站代理
+
+### 适用场景
+
+与前面五种**内网穿透**代理方向相反 —— SOCKS5 让**本地应用通过远程 Server 出口访问公网**。典型场景：
+
+- **公司网络限制**：只能访问内网，想通过家里 VPS 出口访问 Google/YouTube
+- **地域限制**：让 Server 在海外，Client 出口流量看起来来自海外
+- **安全审计**：所有出站流量通过 VPS 中转，留下完整日志
+- **代理链**：本地应用 → SOCKS5 → linkerd → Server 出口 → 目标站点
+
+### 工作原理
+
+```
+本地应用 (curl/浏览器)                      linker-server          公网目标
+    │                                           │                    │
+    │──── SOCKS5 CONNECT google.com:443 ───────▶│                    │
+    │   (Client 侧 SOCKS5 listener 解析)         │                    │
+    │                                           │                    │
+    │──── yamux outbound + SocksRequest ───────▶│                    │
+    │                                           │───── TCP connect ──▶│
+    │                                           │                    │
+    │◀──── SocksResponse(success) ─────────────│◀── 连接建立 ───────│
+    │                                           │                    │
+    │◀──────────────── relay 双向转发 ─────────▶│◀──────────────────▶│
+```
+
+**和其他代理的关键区别**：
+
+| 维度 | 其他 5 种代理 | SOCKS5 |
+|---|---|---|
+| 谁发起连接 | Server 收到外部请求 → 给 Client 开 stream | **Client 主动开 stream** 给 Server |
+| Server 端口 | Server bind 端口等待外部请求 | Server **不 bind 端口**，只被动 accept_stream() |
+| Client 监听 | Client 监听本地后端（被连接） | Client 监听 SOCKS5 端口（接收应用请求） |
+| 方向 | 公网 → Server → Client → 内网 | **Client 本地应用 → Client → Server → 公网** |
+
+### 配置示例
+
+```toml
+[common]
+server_addr = "your-vps.com"
+server_port = 7000
+token = "my-secret-token"
+tls_enable = true          # 强对抗场景建议开启 TLS
+
+[[proxies]]
+name = "outbound-proxy"
+type = "socks"
+local_ip = "127.0.0.1"     # SOCKS5 listener 绑定本地回环
+local_port = 1080           # SOCKS5 标准端口
+# secret_key = "socks-pw"  # 可选：SOCKS5 用户名/密码认证（留空则 NO_AUTH）
+```
+
+### 使用方法
+
+**curl**
+```bash
+# 标准 SOCKS5
+curl --socks5 127.0.0.1:1080 https://www.google.com
+
+# SOCKS5H (SOCKS5 解析域名，Client 侧 DNS 不泄露)
+curl --socks5-hostname 127.0.0.1:1080 https://www.google.com
+```
+
+**SSH 动态转发**
+```bash
+# 等效 ssh -D 1080，但通过 linkerd 隧道
+ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:1080 %h %p' user@target-server
+```
+
+**浏览器**
+- Firefox: 设置 → 网络设置 → SOCKS Host `127.0.0.1` Port `1080`
+- Chrome: 启动参数 `--proxy-server="socks5://127.0.0.1:1080"`
+
+**Git**
+```bash
+git config --global http.proxy socks5h://127.0.0.1:1080
+git config --global https.proxy socks5h://127.0.0.1:1080
+```
+
+**配合终端代理工具**
+```bash
+export ALL_PROXY=socks5://127.0.0.1:1080
+export http_proxy=socks5h://127.0.0.1:1080
+export https_proxy=socks5h://127.0.0.1:1080
+```
+
+### SOCKS5 协议支持
+
+| 能力 | 说明 |
+|---|---|
+| 版本 | SOCKS5 (RFC 1928) |
+| 命令 | CONNECT ✅（BIND / UDP ASSOCIATE 暂不支持） |
+| 地址类型 | IPv4 ✅ / 域名 ✅ / IPv6 ✅ |
+| 认证 | NO_AUTH ✅ / USERNAME-PASSWORD ✅（RFC 1929） |
+| 并发连接 | 无上限（每个 SOCKS5 CONNECT 独立 yamux stream） |
+| 连接上限 | Client 侧默认 2048（通过信号量控制） |
+
+### 安全建议
+
+1. **默认绑定 127.0.0.1**：SOCKS5 listener 不对外暴露，只有本机应用能访问。如果需要局域网其他设备也能用，改 `local_ip = "0.0.0.0"` 并配 `secret_key`
+2. **开启 SOCKS5 认证**：`secret_key = "strong-password"`，防止局域网他人滥用你的代理出口
+3. **配合 TLS**：`tls_enable = true` 加密 Client ↔ Server 之间的 yamux 流量，防止中间人嗅探
+4. **Server 出口 IP**：Server 就是代理出口，所有流量从 Server IP 出去。不要让 Server 兼做其他业务，避免安全风险
+
+### 故障排查
+
+| 现象 | 可能原因 | 排查 |
+|---|---|---|
+| SOCKS5 端口连接不上 | Client 没跑起来 / 1080 被占 | `lsof -i :1080` |
+| curl 报 `Connection refused` | SOCKS5 listener 已启动但 Server 未就绪 | 检查 Client 日志 `SOCKS5 proxy listener started` |
+| curl 超时 | Server `connect(target)` 超时（默认 10s） | 检查 Server 日志 `SOCKS request: connecting target` |
+| 某些网站能开、某些不行 | 目标站点 block 了 Server IP / 速率限制 | 换代理 IP 或配合 User-Agent 伪装 |
+| DNS 泄露 | curl 没用 --socks5-hostname | 改用 `--socks5-hostname` 或配置 SOCKS5 代理 |
+
+---
+
+## 11. TLS / mTLS 加密
 
 ### 自签证书生成
 
@@ -825,7 +943,7 @@ chown -R linkerd:linkerd /etc/linkerd/
 
 ---
 
-## 11. Dashboard & Metrics
+## 12. Dashboard & Metrics
 
 ### Dashboard 访问
 
@@ -911,7 +1029,7 @@ enabled = false
 
 ---
 
-## 12. 环境变量与 .env
+## 13. 环境变量与 .env
 
 ### 环境变量插值
 
@@ -942,7 +1060,7 @@ export LINKER_TOKEN=abc123
 
 ---
 
-## 13. CLI 命令速查
+## 14. CLI 命令速查
 
 ### linkerd-server
 
@@ -982,7 +1100,7 @@ OPTIONS:
 
 ---
 
-## 14. 故障排查
+## 15. 故障排查
 
 ### 常见问题速查表
 
@@ -999,6 +1117,9 @@ OPTIONS:
 | TLS 握手失败 | 证书过期 / CN 不匹配 | `openssl x509 -in server.pem -text` |
 | mTLS 握手失败 | client 证书不被 CA 签发 | 检查 ca_file |
 | UDP 丢包严重 | NAT 类型或防火墙 | 换 TCP / 用 STCP relay |
+| SOCKS5 端口连接不上 | Client 未启动 / 1080 被占 | `lsof -i :1080` |
+| SOCKS5 curl 超时 | Server connect 目标超时（10s） | Server 日志搜 `SOCKS request` |
+| SOCKS5 curl 立即被拒 | secret_key 不匹配（开了 auth 但没传） | 检查 SOCKS5 客户端是否带认证 |
 
 ### 日志等级
 
@@ -1035,33 +1156,38 @@ cargo build --release --bin linkerd-server && \
 
 ---
 
-## 15. 协议类型对比
+## 16. 协议类型对比
 
-| 维度 | TCP | UDP | HTTP | STCP | XTCP |
-|---|---|---|---|---|---|
-| **端口暴露** | 独立端口 | 独立端口 | 共享 8080 | 不暴露 | 不暴露 |
-| **访问控制** | 无（知道端口就能连） | 无 | DNS + Host | secret_key | secret_key |
-| **NAT 穿透** | 依赖 server relay | 依赖 server relay | 依赖 server relay | relay 模式 | P2P 优先+relay |
-| **加密层** | 明/TLS | 明/TLS | 明/TLS/HTTPS | 明/TLS | 明/TLS + P2P UDP |
-| **适用场景** | SSH/DB/通用 | DNS/游戏/SNMP | Web 应用 vhost | 私密内部服务 | 两端都在 NAT 后 |
-| **性能** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | P2P:⭐⭐⭐⭐⭐ Relay:⭐⭐⭐ |
-| **配置复杂度** | 低 | 中 | 中 | 中 | 高 |
-| **服务端端口占用** | 每代理一个 | 每代理一个 | 固定 8080 | 仅主端口 | 仅主端口 |
-| **默认端口分配** | 可自动 | 必填 | 固定 8080 | N/A | N/A |
+| 维度 | TCP | UDP | HTTP | STCP | XTCP | **SOCKS5** |
+|---|---|---|---|---|---|---|
+| **方向** | 内网穿透 | 内网穿透 | 内网穿透 | 内网穿透 | 内网穿透 | **出站代理** |
+| **Server 端口暴露** | 独立端口 | 独立端口 | 共享 8080 | 不暴露 | 不暴露 | **不暴露** |
+| **Client 端口监听** | 无 | 无 | 无 | 无 | 无 | **SOCKS5 listener** |
+| **访问控制** | 无 | 无 | DNS + Host | secret_key | secret_key | NO_AUTH / 用户密码 |
+| **NAT 穿透** | 依赖 server relay | 依赖 server relay | 依赖 server relay | relay 模式 | P2P 优先+relay | **Server 直接出公网** |
+| **加密层** | 明/TLS | 明/TLS | 明/TLS/HTTPS | 明/TLS | 明/TLS + P2P UDP | **明/TLS（建议 TLS）** |
+| **适用场景** | SSH/DB/通用 | DNS/游戏/SNMP | Web 应用 vhost | 私密内部服务 | 两端都在 NAT 后 | **出口代理/GEO 绕过** |
+| **性能** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | P2P:⭐⭐⭐⭐⭐ Relay:⭐⭐⭐ | ⭐⭐⭐⭐ |
+| **配置复杂度** | 低 | 中 | 中 | 中 | 高 | **低** |
+| **默认端口分配** | 可自动 | 必填 | 固定 8080 | N/A | N/A | **固定 1080** |
 
 ### 选型建议
 
 ```
-需要暴露到公网 + 稳定
+内网服务想暴露到公网
   ├── Web 服务  → HTTP 代理
   ├── 数据库    → TCP 代理（或 STCP 不想暴露）
   └── SSH       → TCP 代理
 
-不需要暴露端口 + 安全
+不想暴露端口 + 安全访问
   └── STCP（两端都有公网可达 server）
 
 两端都在 NAT 后面 + 追求性能
   └── XTCP（P2P 优先，失败自动 relay）
+
+本地应用想通过远程 Server 出公网
+  ├── 通用代理（curl/浏览器/Git） → SOCKS5
+  └── 配合 TLS 防止中间人 → SOCKS5 + tls_enable = true
 ```
 
 ---

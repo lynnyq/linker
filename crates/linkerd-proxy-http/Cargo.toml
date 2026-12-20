@@ -11,3 +11,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
 yamux = "0.13"
+
+[lints]
+workspace = true

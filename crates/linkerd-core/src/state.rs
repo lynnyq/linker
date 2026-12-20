@@ -79,7 +79,7 @@ impl DashboardState {
     pub async fn add_relay_bytes(&self, proxy_name: &str, bytes_in: u64, bytes_out: u64) {
         self.total_bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
         self.total_bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
-        if let Some(mut p) = self.proxies.write().await.get_mut(proxy_name) {
+        if let Some(p) = self.proxies.write().await.get_mut(proxy_name) {
             p.bytes_in += bytes_in;
             p.bytes_out += bytes_out;
         }

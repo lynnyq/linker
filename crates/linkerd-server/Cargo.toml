@@ -18,6 +18,7 @@ linkerd-yamux = { path = "../linkerd-yamux" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 linkerd-proxy-http = { path = "../linkerd-proxy-http" }
 linkerd-proxy-xtcp = { path = "../linkerd-proxy-xtcp" }
+linkerd-proxy-socks = { path = "../linkerd-proxy-socks" }
 linkerd-dashboard = { path = "../linkerd-dashboard" }
 tokio = { workspace = true }
 clap = { workspace = true }
@@ -31,3 +32,6 @@ serde_json = { workspace = true }
 default = []
 # 预留 feature 占位，dashboard/metrics 已变为默认内置
 full = []
+
+[lints]
+workspace = true

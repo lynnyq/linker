@@ -1,7 +1,7 @@
 # Linker 设计文档
 
-> 版本: v1.0  
-> 最后更新: 2026-12-16  
+> 版本: v1.1  
+> 最后更新: 2026-12-20  
 > 状态: **核心架构已实现，可运行生产**
 
 ---
@@ -12,7 +12,7 @@
 |---|---|
 | 高性能 | Tokio 异步运行时 + yamux 多路复用，单物理连接承载多数据通道 |
 | 安全可选 | 默认明文、按需 TLS / mTLS（rustls），Token 认证 |
-| 全功能 | TCP / UDP / HTTP / HTTPS / STCP / XTCP 六种代理类型 |
+| 全功能 | TCP / UDP / HTTP / HTTPS / STCP / XTCP / SOCKS5 七种代理类型 |
 | 可观测 | Prometheus metrics + 结构化 tracing 日志 + Web Dashboard |
 | 可扩展 | Workspace 多 crate 结构，新增代理 = 加 crate + 注册 |
 | 跨平台 | Linux / macOS / Windows |
@@ -21,7 +21,9 @@
 
 ## 2. 整体架构
 
-### 2.1 网络拓扑
+### 2.1 网络拓扑（两种方向）
+
+**方向一：内网穿透（传统 frp 模式，Server 开 stream → Client 连本地）**
 
 ```
  [内网服务 A]  [内网服务 B]         [公网用户]
@@ -44,6 +46,27 @@
       │     └────────┼──────────┘        │
       │              ▼                   │
       │       连接转发 / NAT 穿透         │
+      └──────────────────────────────────┘
+```
+
+**方向二：出站代理（SOCKS5，Client 开 stream → Server 连公网）**
+
+```
+ [本地应用 curl/浏览器]
+          │
+          ▼ SOCKS5 CONNECT
+ ┌─────────────────────────┐
+ │     linker-client       │
+ │  SOCKS5 listener (1080) │
+ └───────────┬─────────────┘
+             │  yamux outbound stream
+             ▼
+      ┌──────────────────────────────────┐
+      │        linker-server            │
+      │              │                  │
+      │              ▼ TCP connect       │
+      │        [公网目标 google.com]      │
+      │                                  │
       └──────────────────────────────────┘
 ```
 
@@ -93,6 +116,7 @@ where
 | STCP 代理 | visitor yamux stream | owner yamux stream |
 | UDP 代理 | yamux stream (带 4 字节长度头) | UdpSocket |
 | HTTP 代理 | 外部 HTTP 请求连接 | yamux stream (由 HTTP ingress 打开) |
+| **SOCKS5 代理** | yamux stream (Client 主动开 outbound) | Server TCP connect 公网目标 |
 
 ---
 
@@ -147,11 +171,15 @@ message Message {
     Heartbeat          heartbeat       = 30;
     HeartbeatAck       heartbeat_ack   = 31;
 
-    // 代理请求
+    // 代理请求 (Server → Client 方向)
     TcpProxyRequest    tcp_req         = 100;
     UdpProxyRequest    udp_req         = 101;
     StcpProxyRequest   stcp_req        = 102;
     XtcpBindRequest    xtcp_bind_req   = 103;
+
+    // SOCKS (Client → Server 方向，与上面反向)
+    SocksRequest       socks_req       = 200;
+    SocksResponse      socks_resp      = 201;
   }
 }
 ```
@@ -202,7 +230,7 @@ let _ = stream.write_all(b"STCP_INIT").await;  // 关键！
 
 ```
 linker/
-├── Cargo.toml                  # workspace 根配置（12 个 crate）
+├── Cargo.toml                  # workspace 根配置（13 个 crate）
 ├── rust-toolchain.toml         # 锁定 Rust 1.100.1
 ├── proto/
 │   └── linker.proto           # Protobuf 消息源文件
@@ -221,6 +249,7 @@ linker/
     ├── linkerd-proxy-http/     # HTTP/HTTPS vhost 代理
     ├── linkerd-proxy-stcp/     # STCP 秘密 TCP
     ├── linkerd-proxy-xtcp/     # XTCP P2P 穿透（当前走中继）
+    ├── linkerd-proxy-socks/    # SOCKS5 出站代理
     └── linkerd-dashboard/      # axum Web Dashboard
 ```
 
@@ -280,6 +309,8 @@ linkerd-protocol   linkerd-config   linkerd-yamux
 │                   │  StcpReq → secret 匹配 + relay  │
 │                   │  XtcpBind → 简化版走中继         │
 │                   │ CloseProxy → ack 并清理          │
+│                   │ **accept_stream() → SOCKS 等    │
+│                   │   Client 主动开的 outbound**     │
 │                   └────────────┘                   │
 │                                                    │
 │  全局 Registry:                                     │
@@ -332,6 +363,18 @@ pub type StcpRegistry = Arc<RwLock<HashMap<String, StcpOwnerEntry>>>;
 | `"udp"` | `setup_udp_proxy()` → `UdpSocket::bind` + 会话 map |
 | `"http"` | `register_http_proxy()` → `HttpRouteTableV2.add(domain)` + 确保 ingress 已启动 |
 | `"stcp"` / `"xtcp"` | 只注册到 `stcp_registry`，**不 bind 端口** |
+| `"socks"` | **不走 Server 注册**！Client 端启动 SOCKS5 listener，Server 通过 `accept_stream()` 被动接收 Client 主动开的 outbound yamux streams |
+
+### 5.5 两种 Stream 方向
+
+Linker 有两种 yamux stream 方向：
+
+| 方向 | 谁开 stream | 典型场景 | Server/Client 处理 |
+|---|---|---|---|
+| **Server outbound** | Server 通过 `open_tx` 请求 | TCP/HTTP/STCP：外部请求进来，Server 给 Client 开 stream | Server 调用 `poll_new_outbound`；Client 侧 `accept_stream()` 拿到 inbound |
+| **Client outbound** | Client 通过 `yamux.open_stream()` | **SOCKS5**：本地应用请求，Client 主动开 stream 给 Server | Client 侧 `open_stream()`；Server 侧 `accept_stream()` 拿到 inbound（SOCKS 请求） |
+
+**关键实现点**：Server 的主循环用 `tokio::select!` 同时监听 control stream 的 `recv()` 和 `accept_stream()`，后者会在 Client 主动开 stream 时被唤醒。
 
 ### 5.4 HTTP Ingress（共享 8080 端口）
 

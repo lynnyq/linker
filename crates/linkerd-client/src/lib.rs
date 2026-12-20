@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use linkerd_proxy_xtcp::{NatType, detect_nat_type};
+use linkerd_proxy_xtcp::detect_nat_type;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
@@ -77,8 +77,13 @@ impl ClientSession {
         const MAX_WAIT_SECS: u64 = 60;
 
         loop {
+            let was_reconnect = attempt > 0;
             match self.connect_and_run().await {
                 Ok(_) => {
+                    if was_reconnect {
+                        metrics::counter!(linkerd_core::metrics::names::RECONNECT_SUCCESS_TOTAL)
+                            .increment(1);
+                    }
                     info!("session ended cleanly, reconnecting...");
                     attempt = 0;
                 }
@@ -93,6 +98,8 @@ impl ClientSession {
             let wait = Duration::from_secs(wait_secs.max(1));
             attempt = attempt.saturating_add(1);
 
+            metrics::counter!(linkerd_core::metrics::names::RECONNECT_ATTEMPTS_TOTAL)
+                .increment(1);
             info!(attempt, wait_secs = wait.as_secs(), "backoff: reconnecting in {wait:?}");
             sleep(wait).await;
         }
@@ -105,6 +112,9 @@ impl ClientSession {
         let tcp = timeout(Duration::from_secs(10), TcpStream::connect(&addr))
             .await
             .map_err(|_| LinkerError::Connection("connect timeout".into()))??;
+
+        // 禁用 Nagle 算法：relay 双向流场景下，Nagle 的小包延迟会严重影响吞吐
+        let _ = tcp.set_nodelay(true);
 
         // TLS wrap（如果启用）
         let mut yamux = if self.config.common.tls_enable {
@@ -173,6 +183,7 @@ impl ClientSession {
             // ---- XTCP proxy: 主动做 NAT 检测并上报 ----
             if proxy.proxy_type == "xtcp" {
                 let proxy_name = proxy.name.clone();
+                let secret_key = proxy.secret_key.clone().unwrap_or_default();
                 let yamux_open_tx = yamux.open_tx();
                 tokio::spawn(async move {
                     info!(proxy = %proxy_name, "doing NAT detection (STUN)...");
@@ -191,6 +202,7 @@ impl ClientSession {
                                     let mut framed = FramedStream::new(stream);
                                     let nat_resp = linkerd_protocol::XtcpNatTypeResponse {
                                         proxy_name,
+                                        secret_key,
                                         nat_type: nat_str,
                                         external_addr: ext_addr,
                                     };
@@ -209,6 +221,23 @@ impl ClientSession {
                         }
                     }
                 });
+            }
+
+            // ---- SOCKS proxy: 启动本地 SOCKS5 listener ----
+            if proxy.proxy_type == "socks" {
+                let bind_addr = format!("{}:{}", proxy.local_ip, proxy.local_port);
+                let socks_cfg = linkerd_proxy_socks::SocksConfig {
+                    bind_addr: bind_addr.clone(),
+                    username: proxy.secret_key.clone(), // 复用 secret_key 作为 SOCKS 密码
+                    password: proxy.secret_key.clone(),
+                };
+                let open_tx = yamux.open_tx();
+                tokio::spawn(async move {
+                    if let Err(e) = linkerd_proxy_socks::start_socks_proxy(socks_cfg, open_tx).await {
+                        warn!("SOCKS proxy listener exited: {e}");
+                    }
+                });
+                info!(proxy = %proxy.name, bind = %bind_addr, "SOCKS5 proxy listener started");
             }
         }
 
@@ -229,7 +258,14 @@ async fn do_handshake(
         version: env!("CARGO_PKG_VERSION").into(),
         token: config.common.token.clone().unwrap_or_default(),
         client_id: config.common.client_id.clone().unwrap_or_default(),
-        capabilities: vec!["tcp".into(), "http".into(), "udp".into(), "stcp".into(), "xtcp".into()],
+        capabilities: vec![
+            "tcp".into(),
+            "http".into(),
+            "udp".into(),
+            "stcp".into(),
+            "xtcp".into(),
+            "socks".into(),
+        ],
     };
     framed.send(&hs_req).await?;
 
@@ -351,6 +387,16 @@ async fn handle_inbound_proxy_stream(
 
     info!(proxy = %proxy_name, local = %local_addr, is_udp, "connecting local backend");
 
+    if is_udp {
+        // UDP 路径: bind UdpSocket → length-prefixed datagram ↔ 本地 UDP backend
+        match handle_udp_inbound(framed.into_inner(), local_addr).await {
+            Ok(_) => {}
+            Err(e) => warn!(proxy = %proxy_name, "udp relay error: {e}"),
+        }
+        return Ok(());
+    }
+
+    // TCP 路径
     let local = match TcpStream::connect(&local_addr).await {
         Ok(s) => s,
         Err(e) => {
@@ -358,17 +404,81 @@ async fn handle_inbound_proxy_stream(
             return Ok(());
         }
     };
+    let _ = local.set_nodelay(true);
 
     let yamux_stream = framed.into_inner();
+    let _ = relay(yamux_stream, local).await?;
+    Ok(())
+}
 
-    if is_udp {
-        // UDP relay: yamux 上 length-prefixed frame ↔ 本地 UDP socket
-        // 这里简化：client 端把本地后端当 TCP（假设用户配置的 local_port 是 TCP）
-        // 真正的 UDP 需要 bind local UdpSocket，这里先复用 TCP relay
-        let _ = relay(yamux_stream, local).await?;
-    } else {
-        let _ = relay(yamux_stream, local).await?;
+/// UDP relay client side: length-prefixed datagram protocol ↔ 本地 UDP backend
+///
+/// 协议(和 server 侧对称): 每个 datagram = 4 字节 big-endian len + payload
+///   yamux.read(len+payload) → UdpSocket.send_to(local_backend)
+///   UdpSocket.recv() → yamux.write(len+payload)
+async fn handle_udp_inbound(
+    mut yamux_stream: linkerd_yamux::YamuxStream,
+    local_addr_str: String,
+) -> LinkerResult<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let local_addr: std::net::SocketAddr = local_addr_str
+        .parse()
+        .map_err(|e| linkerd_core::LinkerError::Config(format!("invalid local_addr: {e}")))?;
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.connect(local_addr).await?;
+
+    let mut buf = vec![0u8; 65535];
+
+    loop {
+        tokio::select! {
+            // yamux → 本地 UDP backend
+            read_res = async {
+                let mut len_buf = [0u8; 4];
+                yamux_stream.read_exact(&mut len_buf).await?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                yamux_stream.read_exact(&mut payload).await?;
+                Ok::<_, std::io::Error>(payload)
+            } => {
+                match read_res {
+                    Ok(payload) => {
+                        if socket.send(&payload).await.is_err() {
+                            warn!("udp client: send to backend failed");
+                        }
+                    }
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                            info!("udp client: yamux stream closed");
+                        } else {
+                            warn!("udp client: yamux read error: {e}");
+                        }
+                        break;
+                    }
+                }
+            }
+            // 本地 UDP backend → yamux
+            recv_res = socket.recv(&mut buf) => {
+                match recv_res {
+                    Ok(n) => {
+                        let len = (n as u32).to_be_bytes();
+                        if yamux_stream.write_all(&len).await.is_err()
+                            || yamux_stream.write_all(&buf[..n]).await.is_err()
+                            || yamux_stream.flush().await.is_err()
+                        {
+                            warn!("udp client: yamux write failed");
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("udp client: recv from backend failed: {e}");
+                        break;
+                    }
+                }
+            }
+        }
     }
+
     Ok(())
 }
 
@@ -434,14 +544,9 @@ async fn handle_xtcp_p2p_stream(
     let socket_clone = Arc::clone(&socket);
     tokio::spawn(async move {
         let mut buf = vec![0u8; 1500];
-        loop {
-            match socket_clone.recv_from(&mut buf).await {
-                Ok((n, from)) => {
-                    info!(nbytes = n, from = %from, "P2P listener got UDP packet");
-                    p2p_ready_clone.notify_waiters();
-                }
-                Err(_) => break,
-            }
+        while let Ok((n, from)) = socket_clone.recv_from(&mut buf).await {
+            info!(nbytes = n, from = %from, "P2P listener got UDP packet");
+            p2p_ready_clone.notify_waiters();
         }
     });
 
@@ -474,7 +579,8 @@ async fn handle_xtcp_p2p_stream(
     // --- 循环：等 server 发后续的 P2pRequest（带新的 target_addr），或者超时 ---
     // Server 会在收到 visitor 的 ext_addr 后，再给 owner 发一次带 target_addr 的 P2pRequest
     // 同时也等 UDP listener 通知 p2p_ready
-    let deadline = Duration::from_secs(4); // 总共留 4s 协商（server 有 5s timeout）
+    // deadline 设 5s, 但 server 每步 timeout 是 3s, 正常情况下 server 会先超时 drop stream → 我们收到 EOF 立即退出
+    let deadline = Duration::from_secs(5);
     let start = std::time::Instant::now();
 
     while start.elapsed() < deadline {

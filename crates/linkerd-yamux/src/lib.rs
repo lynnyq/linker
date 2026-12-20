@@ -120,7 +120,16 @@ impl TokioAsyncWrite for YamuxStream {
 
 fn default_config() -> Config {
     let mut cfg = Config::default();
-    cfg.set_max_num_streams(256);
+    // 放大并发 stream 上限: 默认 256 → 4096
+    // 单 client 可能同时有 TCP/HTTP/STCP/UDP 多条代理，每条代理又有多路外部连接
+    // yamux 每个 stream 控制块开销极小（约几十字节），4096 完全可控
+    cfg.set_max_num_streams(4096);
+    // 放大帧尺寸: 默认 16KB → 256KB，减少帧头开销 (每帧 12 字节头)
+    // 跨境/高延迟链路上大帧对吞吐影响显著
+    cfg.set_split_send_size(256 * 1024);
+    // 去掉连接级接收窗口上限 → yamux 自动根据 BDP 调优每个 stream 的窗口
+    // 默认 1 GiB 对高 BDP 路径可能不够，None = 不限制 (但每个 stream 仍有 2x BDP 软上限防 DoS)
+    cfg.set_max_connection_receive_window(None);
     cfg
 }
 
@@ -283,7 +292,7 @@ where
 #[allow(dead_code)]
 fn _assert_traits<
     S: TokioAsyncRead + TokioAsyncWrite + Unpin + Send + 'static,
-    _fut: Future<Output = ()> + Send,
+    Fut: Future<Output = ()> + Send,
 >() {
 }
 

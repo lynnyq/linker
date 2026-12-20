@@ -9,11 +9,18 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{LinkerError, LinkerResult};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 pub type TlsAcceptor = tokio_rustls::TlsAcceptor;
 pub type TlsConnector = tokio_rustls::TlsConnector;
+
+fn default_provider() -> LinkerResult<Arc<CryptoProvider>> {
+    CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| LinkerError::Tls("no default CryptoProvider available".into()))
+}
 
 // ---- Server TLS Acceptor ----
 
@@ -25,8 +32,11 @@ pub fn build_acceptor(
 ) -> LinkerResult<Arc<TlsAcceptor>> {
     let certs = load_pem_certs(cert_file)?;
     let key = load_pem_key(key_file)?;
+    let provider = default_provider()?;
 
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| LinkerError::Tls(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| LinkerError::Tls(e.to_string()))?;
@@ -54,7 +64,12 @@ pub fn build_connector(
         store
     };
 
-    let builder = ClientConfig::builder().with_root_certificates(root_store);
+    let provider = default_provider()?;
+
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| LinkerError::Tls(e.to_string()))?
+        .with_root_certificates(root_store);
 
     let builder = match (client_cert_file, client_key_file) {
         (Some(cf), Some(kf)) => {

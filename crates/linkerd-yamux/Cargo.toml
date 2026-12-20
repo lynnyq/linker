@@ -15,3 +15,6 @@ yamux = { workspace = true }
 futures = { workspace = true }
 futures-io = "0.3"
 linkerd-core = { path = "../linkerd-core" }
+
+[lints]
+workspace = true

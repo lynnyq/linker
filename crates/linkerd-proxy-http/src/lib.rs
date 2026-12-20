@@ -15,14 +15,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use linkerd_core::LinkerResult;
+use linkerd_core::{DashboardState, LinkerResult};
 use linkerd_proxy_tcp::relay;
 use linkerd_yamux::YamuxStream;
 
@@ -66,6 +65,30 @@ impl HttpRouteTableV2 {
         }
     }
 
+    /// 移除某个 session 注册的所有 host 路由
+    pub async fn remove_by_session(&self, session_id: u32) -> usize {
+        let mut w = self.inner.write().await;
+        let before = w.len();
+        w.retain(|_, e| e.session_id != session_id);
+        let removed = before - w.len();
+        if removed > 0 {
+            info!(session_id, removed, "http route removed by session");
+        }
+        removed
+    }
+
+    /// 移除某个 proxy_name 对应的所有 host 路由
+    pub async fn remove_by_proxy(&self, proxy_name: &str) -> usize {
+        let mut w = self.inner.write().await;
+        let before = w.len();
+        w.retain(|_, e| e.proxy_name != proxy_name);
+        let removed = before - w.len();
+        if removed > 0 {
+            info!(proxy_name, removed, "http route removed by proxy");
+        }
+        removed
+    }
+
     pub async fn lookup(&self, host: &str) -> Option<RouteEntry> {
         let r = self.inner.read().await;
         let h = host.to_ascii_lowercase();
@@ -75,6 +98,10 @@ impl HttpRouteTableV2 {
     pub async fn len(&self) -> usize {
         self.inner.read().await.len()
     }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.read().await.is_empty()
+    }
 }
 
 // ============================================================================
@@ -82,10 +109,16 @@ impl HttpRouteTableV2 {
 // ============================================================================
 
 /// 启动 HTTP ingress listener
-pub async fn start_http_ingress(bind_addr: &str, routes: HttpRouteTableV2) -> LinkerResult<()> {
+pub async fn start_http_ingress(
+    bind_addr: &str,
+    routes: HttpRouteTableV2,
+    dashboard: Option<DashboardState>,
+) -> LinkerResult<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?;
-    info!("HTTP ingress listening on {addr}");
+    info!("HTTP ingress listening on {addr} (limit=4096)");
+
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(4096));
 
     loop {
         let (ext_stream, peer) = match listener.accept().await {
@@ -95,10 +128,22 @@ pub async fn start_http_ingress(bind_addr: &str, routes: HttpRouteTableV2) -> Li
                 continue;
             }
         };
+        // 禁用 Nagle：HTTP ingress relay 场景
+        let _ = ext_stream.set_nodelay(true);
+
+        let permit = match conn_limit.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                warn!(peer = %peer, "HTTP ingress connection limit reached, dropping");
+                continue;
+            }
+        };
 
         let routes = routes.clone();
+        let dashboard = dashboard.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_http_connection(ext_stream, peer, routes).await {
+            let _permit = permit;
+            if let Err(e) = handle_http_connection(ext_stream, peer, routes, dashboard).await {
                 warn!("http ingress handler error: {e}");
             }
         });
@@ -109,6 +154,7 @@ async fn handle_http_connection(
     mut ext_stream: tokio::net::TcpStream,
     peer: SocketAddr,
     routes: HttpRouteTableV2,
+    dashboard: Option<DashboardState>,
 ) -> LinkerResult<()> {
     // peek 读 Host header
     let mut peek_buf = vec![0u8; 8192];
@@ -146,7 +192,10 @@ async fn handle_http_connection(
 
     info!(peer = %peer, host, proxy = %entry.proxy_name, "http ingress routing");
 
-    let _ = relay(yamux_stream, ext_stream).await?;
+    let (ab, ba) = relay(yamux_stream, ext_stream).await?;
+    if let Some(d) = &dashboard {
+        d.add_relay_bytes(&entry.proxy_name, ab, ba).await;
+    }
     Ok(())
 }
 

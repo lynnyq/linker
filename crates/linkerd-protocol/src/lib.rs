@@ -17,6 +17,10 @@ use linkerd_core::LinkerResult;
 // Protocol header magic (4 bytes) + payload length (4 bytes)
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"LNKR";
 
+/// 单条协议消息最大允许长度（防止恶意 peer 发大 frame OOM server）
+/// 16MB 足够装下最大的 HTTP header + proxy metadata，UDP relay 也够
+pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
 /// 把任意 prost Message 编码为 [magic][u32 length][payload]
 pub fn encode<T: prost::Message>(msg: &T) -> LinkerResult<Vec<u8>> {
     let bytes = msg.encode_to_vec();
@@ -38,6 +42,11 @@ pub fn decode<T: prost::Message + Default>(buf: &[u8]) -> LinkerResult<Option<(T
         return Err(linkerd_core::LinkerError::Protocol("invalid protocol magic".into()));
     }
     let len = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    if len > MAX_MESSAGE_SIZE {
+        return Err(linkerd_core::LinkerError::Protocol(format!(
+            "message too large: {len} > {MAX_MESSAGE_SIZE} (possible OOM attack)"
+        )));
+    }
     if buf.len() < 8 + len {
         return Ok(None); // 数据不完整
     }

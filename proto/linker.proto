@@ -42,6 +42,10 @@ message Message {
     XtcpBindResponse xtcp_bind_resp = 133;
     XtcpP2pRequest xtcp_p2p_req = 134;
     XtcpP2pResponse xtcp_p2p_resp = 135;
+
+    // SOCKS (Client → Server 方向: 本地应用 → socks listener → yamux → server connect 目标)
+    SocksRequest socks_req = 200;
+    SocksResponse socks_resp = 201;
   }
 }
 
@@ -156,8 +160,9 @@ message XtcpNatTypeRequest {
 
 message XtcpNatTypeResponse {
   string proxy_name = 1;
-  string nat_type = 2;
-  string external_addr = 3;
+  string secret_key = 2;  // 用于正确匹配 owner 身份（同一 proxy_name 可对应不同 secret_key）
+  string nat_type = 3;
+  string external_addr = 4;
 }
 
 message XtcpBindRequest {
@@ -188,4 +193,29 @@ message XtcpP2pResponse {
   string local_addr = 2;    // 实际 bind 的本地 UDP 地址
   string external_addr = 3; // STUN 检测到的公网反射地址
   bool p2p_ready = 4;       // 是否已经收到对方的 UDP 包（打洞成功）
+}
+
+// ============================================================
+// SOCKS5 代理 (Client → Server 出站隧道)
+//
+// 方向:
+//   本地应用 → Client SOCKS5 listener → 解析 SOCKS5 CONNECT
+//     → Client 开 yamux outbound + 发 SocksRequest
+//     → Server 收到 SocksRequest → connect(addr:port)
+//     → relay yamux ↔ 目标 TCP 连接
+//
+// SOCKS5 协议本身 (版本/方法/认证) 在 Client 侧处理，
+// Server 只处理解析好的目标地址
+// ============================================================
+
+message SocksRequest {
+  uint64 connection_id = 1;
+  string target_addr = 2;   // 域名或 IPv4/IPv6
+  uint32 target_port = 3;
+}
+
+message SocksResponse {
+  uint64 connection_id = 1;
+  bool success = 2;
+  string error = 3;
 }

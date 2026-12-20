@@ -1,0 +1,19 @@
+[package]
+name = "linkerd-proxy-socks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linkerd-core = { path = "../linkerd-core" }
+linkerd-protocol = { path = "../linkerd-protocol" }
+linkerd-yamux = { path = "../linkerd-yamux" }
+linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
+
+tokio = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+yamux = { workspace = true }

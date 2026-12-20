@@ -39,3 +39,14 @@ type = "xtcp"
 local_ip = "127.0.0.1"
 local_port = 8888
 secret_key = "${XTCP_KEY}"
+
+# SOCKS5 出站代理 - 本地应用通过远程 Server 访问公网
+[[proxies]]
+name = "outbound"
+type = "socks"
+local_ip = "127.0.0.1"       # SOCKS5 listener bind（建议只绑本机）
+local_port = 1080             # SOCKS5 标准端口
+# secret_key = "${SOCKS_PW}"  # 可选：SOCKS5 用户名/密码认证
+# 留空则 NO_AUTH；如果想局域网其他设备也能连 + 加认证：
+# local_ip = "0.0.0.0"
+# secret_key = "your-socks-password"

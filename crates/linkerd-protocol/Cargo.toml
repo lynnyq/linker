@@ -16,3 +16,6 @@ linkerd-core = { path = "../linkerd-core" }
 
 [build-dependencies]
 prost-build = { workspace = true }
+
+[lints]
+workspace = true

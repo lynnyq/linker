@@ -40,16 +40,20 @@ impl ProxyType {
             ProxyType::Xtcp => "xtcp",
         }
     }
+}
 
-    pub fn from_str(s: &str) -> Option<Self> {
-        Some(match s {
+impl std::str::FromStr for ProxyType {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
             "tcp" => ProxyType::Tcp,
             "udp" => ProxyType::Udp,
             "http" => ProxyType::Http,
             "https" => ProxyType::Https,
             "stcp" => ProxyType::Stcp,
             "xtcp" => ProxyType::Xtcp,
-            _ => return None,
+            _ => return Err(()),
         })
     }
 }
