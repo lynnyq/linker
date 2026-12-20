@@ -1,0 +1,1084 @@
+# Linker 用户使用指南
+
+> frp 替代品 · Rust 编写 · yamux 多路复用 · 支持 TCP / UDP / HTTP / STCP / XTCP 五种代理
+
+---
+
+## 目录
+
+1. [安装与编译](#1-安装与编译)
+2. [快速上手](#2-快速上手)
+3. [Server 配置详解](#3-server-配置详解)
+4. [Client 配置详解](#4-client-配置详解)
+5. [TCP 代理](#5-tcp-代理)
+6. [HTTP / HTTPS 代理](#6-http--https-代理)
+7. [UDP 代理](#7-udp-代理)
+8. [STCP 代理（Secret TCP）](#8-stcp-代理secret-tcp)
+9. [XTCP 代理（P2P 穿透）](#9-xtcp-代理p2p-穿透)
+10. [TLS / mTLS 加密](#10-tls--mtls-加密)
+11. [Dashboard & Metrics](#11-dashboard--metrics)
+12. [环境变量与 .env](#12-环境变量与-env)
+13. [CLI 命令速查](#13-cli-命令速查)
+14. [故障排查](#14-故障排查)
+15. [协议类型对比](#15-协议类型对比)
+
+---
+
+## 1. 安装与编译
+
+### 前置要求
+
+- **Rust 1.85+**（推荐 [rustup](https://rustup.rs) 安装）
+- 操作系统：Linux / macOS / Windows
+
+### 从源码编译
+
+```bash
+git clone https://github.com/lynnyq/linker
+cd linker
+
+# 开发模式
+cargo build
+
+# Release 模式（LTO + strip，体积更小）
+cargo build --release
+```
+
+编译产物：
+
+| 二进制 | 路径 | 作用 |
+|---|---|---|
+| `linkerd-server` | `target/release/linkerd-server` | 服务端（公网入口） |
+| `linkerd-client` | `target/release/linkerd-client` | 客户端（内网主机） |
+
+### 生成示例配置
+
+```bash
+./linkerd-server --gen-config > server.toml
+./linkerd-client --gen-config > client.toml
+```
+
+### 验证配置正确性
+
+```bash
+./linkerd-server -c server.toml --dry-run
+./linkerd-client -c client.toml --dry-run
+```
+
+`dry-run` 只校验配置并打印解析结果，不会真正监听端口或连接。
+
+---
+
+## 2. 快速上手
+
+### 最简拓扑
+
+```
+ 内网主机 (client)        公网服务器 (server)          外部用户
+┌─────────────┐         ┌──────────────┐          ┌─────────┐
+│ linkerd-    │ ──────► │ linkerd-     │ ◄───────  │ ssh 客户端│
+│ client      │ yamux   │ server       │ TCP       │ curl     │
+└─────────────┘ ──────► └──────────────┘ ────────  └─────────┘
+     127.0.0.1:22            *:7000
+  (本地 SSH)    ◄─── 转发 ◄──    *:6022 (暴露端口)
+```
+
+### 三步跑通
+
+**步骤 1：server.toml**（公网服务器）
+
+```toml
+[common]
+bind_addr = "0.0.0.0"
+bind_port = 7000
+token = "my-secret-token"
+```
+
+**步骤 2：client.toml**（内网机器）
+
+```toml
+[common]
+server_addr = "your-server.com"   # 或公网 IP
+server_port = 7000
+token = "my-secret-token"          # 必须和 server 一致
+
+[[proxies]]
+name = "ssh"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 22
+remote_port = 6022
+```
+
+**步骤 3：分别启动**
+
+```bash
+# 公网服务器
+./linkerd-server -c server.toml
+
+# 内网机器
+./linkerd-client -c client.toml
+```
+
+外部用户就可以通过 `ssh -p 6022 your-server.com` 连接内网机器了。
+
+---
+
+## 3. Server 配置详解
+
+### 完整 server.toml
+
+```toml
+# ============================================================
+# Linker Server 完整配置 (server.toml)
+# ============================================================
+
+[common]
+# 监听地址 (0.0.0.0 = 所有网卡)
+bind_addr = "0.0.0.0"
+# 控制端口 — client 连这个端口建立 yamux 会话
+bind_port = 7000
+# UDP 专用端口（可选）
+# bind_udp_port = 7001
+# 鉴权 token — 所有 client 必须提供相同 token
+token = "your-secret-token"
+
+# ---- TLS ----
+# 开启后强制 client 用 TLS 连接（普通 TCP 拒绝）
+# tls_only = false
+# cert_file = "/etc/linkerd/cert.pem"    # Server 证书
+# key_file  = "/etc/linkerd/key.pem"    # Server 私钥
+# ca_file   = "/etc/linkerd/ca.pem"     # 可选：mTLS 时验证 client 证书
+# mtls_enable = false                    # 开启双向证书验证
+
+[dashboard]
+# Web Dashboard — 默认开启
+enabled = true
+addr = "0.0.0.0"
+port = 7002
+# 可选：Basic Auth 保护
+# user = "admin"
+# password = "admin123"
+
+[metrics]
+# Prometheus metrics — 默认开启
+enabled = true
+addr = "0.0.0.0"
+port = 7003
+```
+
+### [common] 字段说明
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `bind_addr` | string | `"0.0.0.0"` | 主端口监听地址 |
+| `bind_port` | u16 | `7000` | yamux 控制端口 |
+| `bind_udp_port` | u16 | 无 | UDP 专用入口（可选） |
+| `token` | string | 无 | 鉴权 token，留空则不校验 |
+| `tls_only` | bool | `false` | 为 true 时拒绝普通 TCP 连接 |
+| `cert_file` | string | 无 | TLS/mTLS 必须提供 |
+| `key_file` | string | 无 | TLS/mTLS 必须提供 |
+| `ca_file` | string | 无 | mTLS 时验证 client 的 CA |
+| `mtls_enable` | bool | `false` | 开启双向证书验证 |
+
+### [dashboard] 字段说明
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | bool | `true` | 是否启用 |
+| `addr` | string | `"0.0.0.0"` | 监听地址 |
+| `port` | u16 | `7002` | HTTP 端口 |
+| `user` | string | 无 | 配了就启用 Basic Auth |
+| `password` | string | 无 | 配了就启用 Basic Auth |
+
+### [metrics] 字段说明
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | bool | `true` | 是否启用 |
+| `addr` | string | `"0.0.0.0"` | 监听地址 |
+| `port` | u16 | `7003` | HTTP 端口 |
+
+### 端口一览
+
+| 服务 | 默认端口 | 协议 | 说明 |
+|---|---|---|---|
+| 主端口 | 7000 | TCP | client 建 yamux 会话 |
+| HTTP Ingress | 8080 | TCP | HTTP 代理共享入口（硬编码，所有 HTTP proxy 共用） |
+| Dashboard | 7002 | HTTP | `/` 首页、`/api/*` 接口 |
+| Metrics | 7003 | HTTP | `/metrics` Prometheus 格式 |
+
+### 防火墙放行
+
+```bash
+# ufw
+sudo ufw allow 7000/tcp   # 主端口
+sudo ufw allow 8080/tcp   # HTTP 代理（如果你有 HTTP proxy）
+sudo ufw allow 9002/tcp   # Dashboard（可选）
+sudo ufw allow 9003/tcp   # Metrics（可选）
+
+# iptables
+sudo iptables -A INPUT -p tcp --dport 7000 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 8080 -j ACCEPT
+```
+
+---
+
+## 4. Client 配置详解
+
+### 完整 client.toml
+
+```toml
+# ============================================================
+# Linker Client 完整配置 (client.toml)
+# ============================================================
+
+[common]
+server_addr = "your-server.com"
+server_port = 7000
+token = "your-secret-token"
+
+# 可选
+# client_id = "my-macbook"       # 用于 Dashboard 识别
+# tls_enable = true               # Server 开了 tls_only 时必须开
+# ca_file = "/etc/linkerd/ca.pem"  # 自签证书时需要
+# insecure = true                 # 开发时跳过证书验证（生产别用）
+# cert_file = "client-cert.pem"   # mTLS 时需要
+# key_file  = "client-key.pem"
+
+# ---- 代理列表 ----
+# 每个 [[proxies]] 块定义一个代理
+# 可以同时声明多个，类型混合
+
+[[proxies]]
+name = "ssh"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 22
+remote_port = 6022
+
+[[proxies]]
+name = "web"
+type = "http"
+local_ip = "127.0.0.1"
+local_port = 3000
+custom_domains = ["api.yourdomain.com"]
+
+[[proxies]]
+name = "secure-db"
+type = "stcp"
+local_ip = "127.0.0.1"
+local_port = 5432
+secret_key = "db-connection-secret-abc"
+
+[[proxies]]
+name = "iot-sensor"
+type = "udp"
+local_ip = "127.0.0.1"
+local_port = 9000
+remote_port = 9000
+
+[[proxies]]
+name = "p2p-camera"
+type = "xtcp"
+local_ip = "127.0.0.1"
+local_port = 8081
+secret_key = "camera-secret-key"
+```
+
+### [common] 字段说明
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `server_addr` | string | 必填 | server 地址 |
+| `server_port` | u16 | `7000` | server 主端口 |
+| `token` | string | 无 | 必须和 server 一致 |
+| `client_id` | string | 无 | Dashboard 里显示的名字 |
+| `tls_enable` | bool | `false` | 是否启用 TLS |
+| `ca_file` | string | 无 | 自签证书的 CA 文件 |
+| `insecure` | bool | `false` | 跳过证书验证（仅开发） |
+| `cert_file` | string | 无 | mTLS 客户端证书 |
+| `key_file` | string | 无 | mTLS 客户端私钥 |
+
+### ProxyItem 通用字段
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `name` | string | ✅ | 代理唯一名称 |
+| `type` | string | ✅ | `"tcp"` / `"http"` / `"udp"` / `"stcp"` / `"xtcp"` |
+| `local_ip` | string | ✅ | 本地 backend 地址，默认 `"127.0.0.1"` |
+| `local_port` | u16 | ✅ | 本地 backend 端口 |
+| `remote_port` | u16 | 可选 | server 上监听的端口（TCP/UDP） |
+| `custom_domains` | []string | HTTP 必填 | Host 域名列表 |
+| `secret_key` | string | STCP/XTCP 必填 | 匹配 visitor 的密钥 |
+
+### 断线重连机制
+
+client 内置**指数退避 + 抖动**自动重连：
+
+```
+1s  → 2s  → 4s  → 8s  → 16s → 32s → 60s（上限）
+     +[0, base/2] 随机抖动避免惊群
+```
+
+session 正常结束会重置计数器。
+
+---
+
+## 5. TCP 代理
+
+### 适用场景
+
+把内网任意 TCP 服务暴露到公网指定端口：SSH、数据库、Redis、内部 API 等。
+
+### 工作原理
+
+```
+外部用户 ──TCP──► server:port ──yamux──► client ──TCP──► 本地服务
+                 (server 端独立端口)      (client 端转发)
+```
+
+每个 TCP 代理在 server 上占用**一个独立监听端口**。
+
+### 配置示例
+
+**场景 A：暴露 SSH**
+
+```toml
+[[proxies]]
+name = "ssh"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 22
+remote_port = 6022        # 固定端口
+```
+
+使用：`ssh -p 6022 user@your-server.com`
+
+**场景 B：暴露 MySQL**
+
+```toml
+[[proxies]]
+name = "mysql"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 3306
+remote_port = 63306
+```
+
+使用：`mysql -h your-server.com -P 63306 -u root -p`
+
+**场景 C：自动分配端口（不写 remote_port）**
+
+```toml
+[[proxies]]
+name = "redis"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 6379
+# 不写 remote_port → server 随机分配
+```
+
+client 启动日志会打印分配到的端口：
+```
+INFO tcp proxy registered name=redis remote_port=42178
+```
+
+### 多 TCP 代理并行
+
+```toml
+[[proxies]]
+name = "ssh"
+type = "tcp"
+local_port = 22
+remote_port = 6022
+
+[[proxies]]
+name = "mysql"
+type = "tcp"
+local_port = 3306
+remote_port = 63306
+
+[[proxies]]
+name = "redis"
+type = "tcp"
+local_port = 6379
+remote_port = 63790
+```
+
+三个代理分别占用 server 的 6022、63306、63790 端口。
+
+---
+
+## 6. HTTP / HTTPS 代理
+
+### 适用场景
+
+把内网 Web 服务暴露到公网，基于 **Host 头路由**。多个 HTTP 代理**共享 server 的 8080 端口**。
+
+### 工作原理
+
+```
+外部 ──HTTP──► server:8080 ──peek Host──► 路由表 ──yamux──► client ──► 本地 Web
+                  (共享 ingress)         (按域名匹配)
+```
+
+### 前置条件
+
+**DNS 解析**：所有 `custom_domains` 必须 A 记录指向 server IP。
+
+```
+api.yourdomain.com    →  你的 server IP
+admin.yourdomain.com  →  你的 server IP
+```
+
+### 配置示例
+
+```toml
+# Proxy 1: API 服务
+[[proxies]]
+name = "api"
+type = "http"
+local_ip = "127.0.0.1"
+local_port = 3000
+custom_domains = ["api.yourdomain.com"]
+
+# Proxy 2: Admin 后台
+[[proxies]]
+name = "admin"
+type = "http"
+local_ip = "127.0.0.1"
+local_port = 8081
+custom_domains = ["admin.yourdomain.com"]
+
+# Proxy 3: 同个本地服务绑多个域名
+[[proxies]]
+name = "web"
+type = "http"
+local_ip = "127.0.0.1"
+local_port = 8080
+custom_domains = ["www.yourdomain.com", "yourdomain.com", "m.yourdomain.com"]
+```
+
+使用：浏览器访问 `http://api.yourdomain.com:8080`（或者把 80/443 也转发到 8080）
+
+### 让 HTTP 代理走 80 端口
+
+server 上 root 用户执行一次端口转发：
+
+```bash
+sudo iptables -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8080
+sudo iptables -t nat -A PREROUTING -p tcp --dport 443 -j REDIRECT --to-port 8443
+```
+
+或者用 nginx 反代（推荐生产用）：
+
+```nginx
+server {
+    listen 80;
+    server_name api.yourdomain.com;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+### HTTPS / TLS 支持
+
+Linker 的 HTTP 代理是**纯 TCP relay + Host 路由**，它不解析 HTTP 内容、不终止 TLS。这意味着：
+
+- **后端 HTTPS**：linkerd 透明转发，后端自己处理证书
+- **前端 HTTPS**：推荐在 server 前面加 nginx/Caddy 做 TLS 终止，再反代到 linkerd 的 8080
+
+```
+浏览器 ──TLS──► Caddy/nginx ──HTTP──► linkerd:8080 ──yamux──► client ──► 本地 HTTPS
+```
+
+### 端口冲突说明
+
+HTTP ingress 默认硬编码 **8080**（见 `linkerd-server/src/lib.rs` 里的 `DEFAULT_HTTP_INGRESS_PORT`）。如果这个端口被其他服务占用，HTTP proxy 会注册失败。
+
+```bash
+# 检查端口占用
+lsof -i :8080
+```
+
+---
+
+## 7. UDP 代理
+
+### 适用场景
+
+内网 UDP 服务穿透：游戏服务器、DNS、SNMP、NTP、传感器数据上报等。
+
+### 配置示例
+
+```toml
+# 场景：把内网 DNS 暴露到公网
+[[proxies]]
+name = "dns"
+type = "udp"
+local_ip = "127.0.0.1"
+local_port = 53
+remote_port = 15353
+
+# 场景：SNMP 监控
+[[proxies]]
+name = "snmp"
+type = "udp"
+local_ip = "192.168.1.50"    # 直接指定内网设备
+local_port = 161
+remote_port = 1161
+
+# 场景：游戏服务器（NAT 游戏穿透）
+[[proxies]]
+name = "game"
+type = "udp"
+local_ip = "127.0.0.1"
+local_port = 27015
+remote_port = 27015
+```
+
+### 工作原理
+
+```
+外部 ──UDP──► server:remote_port ──yamux──► client ──UDP──► 本地服务
+                 (server 维护会话表)       (client 转发)
+```
+
+server 用 `client_addr → yamux_stream` 映射维护会话，超时自动回收。client 端 UDP 包通过 **4 字节大端长度前缀** 封装在 yamux stream 上传输。
+
+### 注意事项
+
+1. **remote_port 必填**：UDP 代理需要 server 端明确绑定端口（TCP 可以随机分配）
+2. **NAT 设备穿透不稳定**：UDP 对 NAT 类型敏感，对称 NAT 可能丢包
+3. **流量审计**：UDP 代理不在 Dashboard 里展示每条 proxy 的 bytes 统计（全局总量有）
+
+---
+
+## 8. STCP 代理（Secret TCP）
+
+### 适用场景
+
+**不暴露公网端口**的私密代理。只有知道 `secret_key` 的 visitor client 才能访问。适合：
+
+- 内部数据库连接（不想暴露到公网）
+- Agent 访问管理后台
+- IoT 设备远程调试
+
+### 工作原理
+
+```
+Owner client                    Server                    Visitor client
+  (被访问方)                     (中继)                      (访问方)
+   │                              │                            │
+   │ register STCP with secret    │                            │
+   │─────────────────────────────►│                            │
+   │                              │                            │
+   │                              │    visitor 带 secret_key   │
+   │                              │◄───────────────────────────│
+   │                              │                            │
+   │◄──── yamux outbound ─────────┴──────── yamux outbound ───►│
+   │                              │                            │
+   │◄───────────── relay ─────────────────────────────────────►│
+   │                              │                            │
+```
+
+### Owner 端配置（被访问方）
+
+```toml
+[common]
+server_addr = "your-server.com"
+server_port = 7000
+token = "my-secret-token"
+client_id = "db-server-01"    # 可选：便于区分 owner
+
+[[proxies]]
+name = "secret-db"
+type = "stcp"
+local_ip = "127.0.0.1"
+local_port = 5432
+secret_key = "abc123-xYz-secret"    # 必须和 visitor 一致
+```
+
+### Visitor 端配置（访问方）
+
+```toml
+[common]
+server_addr = "your-server.com"
+server_port = 7000
+token = "my-secret-token"
+client_id = "dev-laptop"
+
+[[proxies]]
+name = "db-via-stcp"
+type = "stcp"
+local_ip = "127.0.0.1"
+local_port = 15432                  # 本地映射端口
+secret_key = "abc123-xYz-secret"    # 和 owner 一致
+```
+
+### 使用
+
+visitor 配置好后，本地开一个监听端口（`local_port`），连接就像普通 TCP：
+
+```bash
+psql -h 127.0.0.1 -p 15432 -U root -d mydb
+```
+
+数据路径：`visitor:15432 → visitor client → yamux → server relay → yamux → owner client → 127.0.0.1:5432`
+
+### 端口暴露说明
+
+**STCP 不在 server 上开端口**！它完全走 yamux 中继，只有 yamux 主端口 7000 需要放行。这是 STCP 和 TCP 最大的区别。
+
+### 多 Owner / 多 Visitor
+
+同一个 `secret_key` 可以有多个 owner 注册（key = `name:secret_key`），最后一个注册的会覆盖。多个 visitor 可以同时用同一个 secret_key，server 会分别为每个 visitor 开独立 relay stream。
+
+---
+
+## 9. XTCP 代理（P2P 穿透）
+
+### 适用场景
+
+两端都在 NAT 后面，中间没有公网服务器的 relay 延迟太高。XTCP 优先尝试 **P2P UDP 打洞**，失败自动回退到 STCP 中继模式。
+
+### 工作原理
+
+```
+Owner NAT ──────────────── P2P UDP 打洞 ──────────────── Visitor NAT
+   │                                                           │
+   │◄───── Server 协调 NAT 信息交换 ─────►                      │
+   │                                                           │
+   │                 （P2P 失败时回退）                           │
+   │◄───── yamux relay (STCP 兜底) ───►                       │
+   ▼                                                           ▼
+ Owner local service                                     Visitor local client
+```
+
+### P2P 流程
+
+1. Owner 端 `detect_nat_type()` — 用 STUN 探测 NAT 类型（默认用 Google STUN servers）
+2. Server 交换 Owner/Visitor 的 external_addr
+3. 两端各自绑定 UDP socket，尝试向对方 external_addr 打洞
+4. 两边都 p2p_ready → 直接 UDP 隧道；失败 → 回退 relay
+
+### NAT 类型与打洞成功率
+
+| Owner \ Visitor | Open | Full Cone | Restricted | Port Restricted | Symmetric |
+|---|---|---|---|---|---|
+| **Open** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Full Cone** | ✅ | ✅ | ✅ | ✅ | ❌ |
+| **Restricted** | ✅ | ✅ | ❌ | ❌ | ❌ |
+| **Port Restricted** | ✅ | ✅ | ❌ | ❌ | ❌ |
+| **Symmetric** | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+> 简化版 NAT 检测：Owner 探测后会上报 NAT 类型到 Server。Symmetric + Symmetric 互相基本无法 P2P，此时直接走 relay。
+
+### 配置示例
+
+**Owner 端（被访问方）**
+
+```toml
+[common]
+server_addr = "your-server.com"
+server_port = 7000
+token = "my-secret-token"
+client_id = "office-camera"
+
+[[proxies]]
+name = "camera-video"
+type = "xtcp"
+local_ip = "127.0.0.1"
+local_port = 8081
+secret_key = "camera-stcp-secret"
+```
+
+**Visitor 端（访问方）**
+
+```toml
+[common]
+server_addr = "your-server.com"
+server_port = 7000
+token = "my-secret-token"
+client_id = "home-laptop"
+
+[[proxies]]
+name = "camera-client"
+type = "xtcp"
+local_ip = "127.0.0.1"
+local_port = 18081
+secret_key = "camera-stcp-secret"
+```
+
+### 使用
+
+```bash
+# 本地映射端口 18081 → 远程 8081
+curl http://127.0.0.1:18081/stream
+```
+
+### 日志观察 P2P 结果
+
+Server 日志会打印：
+```
+INFO xtcp bind accepted proxy=camera-video p2p_possible=true
+INFO XTCP P2P hole punching SUCCESS — direct UDP path
+# 或者
+INFO XTCP P2P failed, falling back to relay
+```
+
+### STUN Server 列表（代码内置）
+
+```rust
+const DEFAULT_STUN_SERVERS: &[&str] = &[
+    "stun.l.google.com:19302",
+    "stun1.l.google.com:19302",
+    "stun.miwifi.com:3478",
+    "stun.chat.bilibili.com:3478",
+];
+```
+
+所有都不通 → NAT 类型判为 `Blocked`，直接走 relay。
+
+---
+
+## 10. TLS / mTLS 加密
+
+### 自签证书生成
+
+```bash
+# 生成 Server 证书 + CA
+openssl req -x509 -newkey rsa:4096 -keyout ca.key -out ca.pem \
+  -days 3650 -nodes -subj "/CN=Linker CA"
+
+openssl req -newkey rsa:2048 -keyout server.key -out server.csr \
+  -nodes -subj "/CN=your-server.com"
+
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out server.pem -days 365
+
+# Client 证书（mTLS 需要）
+openssl req -newkey rsa:2048 -keyout client.key -out client.csr \
+  -nodes -subj "/CN=my-client"
+
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out client.pem -days 365
+```
+
+### Server 端 TLS
+
+```toml
+[common]
+bind_addr = "0.0.0.0"
+bind_port = 7000
+token = "secret"
+tls_only = true
+cert_file = "/etc/linkerd/server.pem"
+key_file  = "/etc/linkerd/server.key"
+```
+
+`tls_only = true` 后拒绝普通 TCP 连接，没有 TLS 的 client 握手会失败。
+
+### Client 端 TLS
+
+```toml
+[common]
+server_addr = "your-server.com"
+server_port = 7000
+token = "secret"
+tls_enable = true
+ca_file = "/etc/linkerd/ca.pem"    # 自签证书需要；公开证书可留空
+# insecure = true                   # 仅跳过证书验证（开发）
+```
+
+### mTLS（双向证书）
+
+Server 配置：
+```toml
+[common]
+tls_only = true
+mtls_enable = true
+cert_file = "server.pem"
+key_file  = "server.key"
+ca_file   = "ca.pem"              # 用于验证 client 证书
+```
+
+Client 配置：
+```toml
+[common]
+tls_enable = true
+ca_file   = "ca.pem"
+cert_file = "client.pem"
+key_file  = "client.key"
+```
+
+### 证书文件权限
+
+```bash
+chmod 600 /etc/linkerd/*.key
+chown -R linkerd:linkerd /etc/linkerd/
+```
+
+---
+
+## 11. Dashboard & Metrics
+
+### Dashboard 访问
+
+默认地址：`http://<server-ip>:7002/`
+
+| 端点 | 格式 | 说明 |
+|---|---|---|
+| `/` | HTML | **带图表的 Web UI**（2 秒轮询） |
+| `/api/health` | JSON | 健康检查 `{"status":"ok"}` |
+| `/api/status` | JSON | 全局统计（版本、连接数、流量、错误） |
+| `/api/clients` | JSON | 在线客户端列表 |
+| `/api/proxies` | JSON | 已注册代理列表 |
+
+### Dashboard 页面组件
+
+```
+┌──────────────────────────────────────────────────┐
+│ ◆ Linker Dashboard       v0.1.0  ● 正常         │
+├─────┬─────┬─────┬─────┬─────────────────────────┤
+│客户端│代理数 │入站  │出站  │握手错误                 │
+│  3  │  8  │ 12MB│ 8MB │ 0                      │
+├─────┴─────┴─────┴─────┴─────────────────────────┤
+│ 流量趋势 (B/s)    │ 客户端数量                    │
+├────────────────────┼──────────────────────────────┤
+│ 在线客户端          │ 注册代理                      │
+└────────────────────┴──────────────────────────────┘
+```
+
+- 每 2 秒刷新一次
+- 流量速率由前端计算（后一次 total − 前一次 total / 时间差）
+- 图表保留最近 60 个样本（约 2 分钟）
+
+### Dashboard 开启 Basic Auth
+
+```toml
+[dashboard]
+addr = "0.0.0.0"
+port = 7002
+user = "admin"
+password = "admin123"
+```
+
+浏览器会弹登录框，curl 测试：
+```bash
+curl -u admin:admin123 http://127.0.0.1:7002/api/status
+```
+
+### Prometheus Metrics
+
+默认地址：`http://<server-ip>:7003/metrics`
+
+暴露的指标：
+
+| 指标名 | 类型 | 说明 |
+|---|---|---|
+| `linkerd_proxy_bytes_total` | Counter | 代理累计流量（按 proxy 名称分） |
+| `linkerd_proxy_connections_active` | Gauge | 活跃代理连接数 |
+| `linkerd_server_clients_connected` | Gauge | 在线 client 数 |
+| `linkerd_handshake_errors_total` | Counter | Token 不匹配等握手错误 |
+| `linkerd_reconnect_attempts_total` | Counter | client 重连次数 |
+| `linkerd_reconnect_success_total` | Counter | client 重连成功次数 |
+| `linkerd_relay_bytes_total` | Counter | 中继数据量 |
+
+### Prometheus scrape 配置
+
+```yaml
+scrape_configs:
+  - job_name: 'linkerd'
+    static_configs:
+      - targets: ['your-server.com:7003']
+    scrape_interval: 15s
+```
+
+### 关闭 Dashboard 或 Metrics
+
+```toml
+[dashboard]
+enabled = false
+
+[metrics]
+enabled = false
+```
+
+---
+
+## 12. 环境变量与 .env
+
+### 环境变量插值
+
+配置文件里可以用 `${VAR_NAME}` 语法引用环境变量：
+
+```toml
+[common]
+token = "${LINKER_TOKEN}"
+server_addr = "${LINKER_SERVER:-127.0.0.1}"   # 支持默认值
+```
+
+### .env 文件自动加载
+
+在 client.toml / server.toml **同目录**放 `.env` 文件，会被自动加载：
+
+```bash
+# .env
+LINKER_TOKEN=my-production-token
+LINKER_SERVER=linker.example.com
+```
+
+### 启动时注入
+
+```bash
+export LINKER_TOKEN=abc123
+./linkerd-client -c client.toml
+```
+
+---
+
+## 13. CLI 命令速查
+
+### linkerd-server
+
+```
+linkerd-server [OPTIONS]
+
+OPTIONS:
+  -c, --config <FILE>     配置文件路径 [default: server.toml]
+      --gen-config        打印示例 server.toml 并退出
+      --dry-run           只加载+验证配置，不启动服务
+  -V, --version           版本号
+  -h, --help              帮助信息
+
+示例:
+  linkerd-server -c /etc/linkerd/server.toml
+  linkerd-server --gen-config > server.toml
+  linkerd-server -c server.toml --dry-run
+```
+
+### linkerd-client
+
+```
+linkerd-client [OPTIONS]
+
+OPTIONS:
+  -c, --config <FILE>     配置文件路径 [default: client.toml]
+      --gen-config        打印示例 client.toml 并退出
+      --dry-run           只加载+验证配置，不启动连接
+  -V, --version           版本号
+  -h, --help              帮助信息
+
+示例:
+  linkerd-client -c /etc/linkerd/client.toml
+  linkerd-client --gen-config > client.toml
+  linkerd-client -c client.toml --dry-run
+```
+
+---
+
+## 14. 故障排查
+
+### 常见问题速查表
+
+| 现象 | 可能原因 | 排查命令 |
+|---|---|---|
+| client 握手失败 `invalid token` | token 不一致 | 检查两边 token 是否完全匹配 |
+| server 日志 `Address already in use` | 端口被占 | `lsof -i :7000` |
+| client 不断重连 | server 主端口不通 | `telnet server 7000` |
+| HTTP 代理 404 | Host 头没匹配到 DNS | `dig api.yourdomain.com` |
+| HTTP ingress 启动失败 | 8080 被占 | `lsof -i :8080` |
+| STCP 连不上 | secret_key 不匹配 / owner 没注册 | Dashboard 看 clients/proxies |
+| XTCP 一直 relay | 两端 NAT 类型不支持 P2P | 日志搜 `p2p_possible` |
+| Dashboard 访问不了 | 绑定了 127.0.0.1 | 改 server.toml `addr = "0.0.0.0"` |
+| TLS 握手失败 | 证书过期 / CN 不匹配 | `openssl x509 -in server.pem -text` |
+| mTLS 握手失败 | client 证书不被 CA 签发 | 检查 ca_file |
+| UDP 丢包严重 | NAT 类型或防火墙 | 换 TCP / 用 STCP relay |
+
+### 日志等级
+
+通过 `RUST_LOG` 环境变量控制：
+
+```bash
+RUST_LOG=info    ./linkerd-server -c server.toml     # 默认
+RUST_LOG=debug   ./linkerd-server -c server.toml    # 详细
+RUST_LOG=trace   ./linkerd-server -c server.toml    # 最详细
+RUST_LOG=warn    ./linkerd-server -c server.toml    # 只警告+错误
+RUST_LOG=linkerd_proxy_http=trace ./linkerd-server  # 单独模块
+```
+
+### 查看在线代理
+
+```bash
+curl http://127.0.0.1:7002/api/proxies | jq .
+curl http://127.0.0.1:7002/api/clients | jq .
+```
+
+### 手动编译检查
+
+```bash
+# 全量编译
+cargo build --release
+
+# 只编译 server
+cargo build --release --bin linkerd-server
+
+# 编译并自动复制到 bin/
+cargo build --release --bin linkerd-server && \
+  cp target/release/linkerd-server target/release/bin/
+```
+
+---
+
+## 15. 协议类型对比
+
+| 维度 | TCP | UDP | HTTP | STCP | XTCP |
+|---|---|---|---|---|---|
+| **端口暴露** | 独立端口 | 独立端口 | 共享 8080 | 不暴露 | 不暴露 |
+| **访问控制** | 无（知道端口就能连） | 无 | DNS + Host | secret_key | secret_key |
+| **NAT 穿透** | 依赖 server relay | 依赖 server relay | 依赖 server relay | relay 模式 | P2P 优先+relay |
+| **加密层** | 明/TLS | 明/TLS | 明/TLS/HTTPS | 明/TLS | 明/TLS + P2P UDP |
+| **适用场景** | SSH/DB/通用 | DNS/游戏/SNMP | Web 应用 vhost | 私密内部服务 | 两端都在 NAT 后 |
+| **性能** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | P2P:⭐⭐⭐⭐⭐ Relay:⭐⭐⭐ |
+| **配置复杂度** | 低 | 中 | 中 | 中 | 高 |
+| **服务端端口占用** | 每代理一个 | 每代理一个 | 固定 8080 | 仅主端口 | 仅主端口 |
+| **默认端口分配** | 可自动 | 必填 | 固定 8080 | N/A | N/A |
+
+### 选型建议
+
+```
+需要暴露到公网 + 稳定
+  ├── Web 服务  → HTTP 代理
+  ├── 数据库    → TCP 代理（或 STCP 不想暴露）
+  └── SSH       → TCP 代理
+
+不需要暴露端口 + 安全
+  └── STCP（两端都有公网可达 server）
+
+两端都在 NAT 后面 + 追求性能
+  └── XTCP（P2P 优先，失败自动 relay）
+```
+
+---
+
+## 附录
+
+### 项目文档索引
+
+| 文档 | 路径 | 说明 |
+|---|---|---|
+| 设计文档 | [DESIGN.md](DESIGN.md) | 架构、协议、yamux 模型 |
+| 开发手册 | [DEVELOPMENT.md](DEVELOPMENT.md) | 开发环境、测试、新增代理 |
+| 编译配置 | [BUILD.md](BUILD.md) | Cargo features、交叉编译 |
+| 部署指南 | [DEPLOYMENT.md](DEPLOYMENT.md) | systemd、Docker、TLS |
+| 项目规范 | [PROJECT_SPEC.md](PROJECT_SPEC.md) | 代码风格、CI、规范 |
+| 本文件 | [USAGE.md](USAGE.md) | 用户使用指南（当前） |
+
+### License
+
+Dual-licensed under **MIT** or **Apache-2.0**

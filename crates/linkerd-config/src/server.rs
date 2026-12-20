@@ -33,8 +33,10 @@ pub struct Common {
     pub mtls_enable: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct DashboardConfig {
+    #[serde(default = "default_dashboard_enabled")]
+    pub enabled: bool,
     #[serde(default = "default_dashboard_addr")]
     pub addr: String,
     #[serde(default = "default_dashboard_port")]
@@ -59,17 +61,32 @@ fn default_bind_addr() -> String {
 fn default_bind_port() -> u16 {
     7000
 }
+fn default_dashboard_enabled() -> bool {
+    true
+}
 fn default_dashboard_addr() -> String {
-    "127.0.0.1".into()
+    "0.0.0.0".into()
 }
 fn default_dashboard_port() -> u16 {
     7002
 }
 fn default_metrics_addr() -> String {
-    "127.0.0.1".into()
+    "0.0.0.0".into()
 }
 fn default_metrics_port() -> u16 {
     7003
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        DashboardConfig {
+            enabled: default_dashboard_enabled(),
+            addr: default_dashboard_addr(),
+            port: default_dashboard_port(),
+            user: None,
+            password: None,
+        }
+    }
 }
 
 impl Default for MetricsConfig {

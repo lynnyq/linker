@@ -18,7 +18,7 @@ linkerd-yamux = { path = "../linkerd-yamux" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 linkerd-proxy-http = { path = "../linkerd-proxy-http" }
 linkerd-proxy-xtcp = { path = "../linkerd-proxy-xtcp" }
-linkerd-dashboard = { path = "../linkerd-dashboard", optional = true }
+linkerd-dashboard = { path = "../linkerd-dashboard" }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
@@ -29,5 +29,5 @@ serde_json = { workspace = true }
 
 [features]
 default = []
-dashboard = ["dep:linkerd-dashboard"]
-full = ["dashboard"]
+# 预留 feature 占位，dashboard/metrics 已变为默认内置
+full = []

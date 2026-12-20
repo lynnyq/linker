@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Linker Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background: #0f1220;
+    color: #e0e6ed;
+    min-height: 100vh;
+    padding: 20px;
+  }
+  .container { max-width: 1400px; margin: 0 auto; }
+
+  /* Header */
+  header {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 16px 24px;
+    background: linear-gradient(135deg, #1a1f36 0%, #162032 100%);
+    border-radius: 12px;
+    margin-bottom: 20px;
+    border: 1px solid #2a3350;
+  }
+  header h1 { font-size: 22px; font-weight: 600; }
+  header h1 .accent { color: #6c8cff; }
+  .header-right { display: flex; align-items: center; gap: 16px; font-size: 13px; color: #8894a8; }
+  .health-pill {
+    padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 500;
+  }
+  .health-pill.ok { background: rgba(34,197,94,0.15); color: #22c55e; }
+  .health-pill.err { background: rgba(239,68,68,0.15); color: #ef4444; }
+  .health-pill.checking { background: rgba(234,179,8,0.15); color: #eab308; }
+
+  /* KPI Cards */
+  .kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-bottom: 20px; }
+  @media (max-width: 1100px) { .kpi-row { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 640px) { .kpi-row { grid-template-columns: repeat(2, 1fr); } }
+
+  .kpi {
+    background: #1a1f36;
+    border-radius: 12px;
+    padding: 20px;
+    border: 1px solid #2a3350;
+    position: relative;
+    overflow: hidden;
+  }
+  .kpi::before {
+    content: ''; position: absolute; top: 0; left: 0; width: 100%; height: 3px;
+  }
+  .kpi.clients::before { background: linear-gradient(90deg, #6c8cff, #4f6ef7); }
+  .kpi.proxies::before { background: linear-gradient(90deg, #22c55e, #16a34a); }
+  .kpi.bin::before { background: linear-gradient(90deg, #f59e0b, #d97706); }
+  .kpi.bout::before { background: linear-gradient(90deg, #a855f7, #9333ea); }
+  .kpi.errs::before { background: linear-gradient(90deg, #ef4444, #dc2626); }
+
+  .kpi-label { font-size: 12px; color: #8894a8; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; }
+  .kpi-value { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 12px; color: #5c6678; margin-top: 4px; }
+  .kpi.clients .kpi-value { color: #6c8cff; }
+  .kpi.proxies .kpi-value { color: #22c55e; }
+  .kpi.bin .kpi-value { color: #f59e0b; }
+  .kpi.bout .kpi-value { color: #a855f7; }
+  .kpi.errs .kpi-value { color: #ef4444; }
+
+  /* Charts */
+  .charts-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
+  @media (max-width: 900px) { .charts-row { grid-template-columns: 1fr; } }
+  .chart-card {
+    background: #1a1f36; border-radius: 12px; padding: 20px;
+    border: 1px solid #2a3350;
+  }
+  .chart-title { font-size: 14px; font-weight: 600; color: #c0c8d8; margin-bottom: 12px; }
+  .chart-wrap { position: relative; height: 240px; }
+
+  /* Tables */
+  .tables-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }
+  @media (max-width: 900px) { .tables-row { grid-template-columns: 1fr; } }
+  .table-card {
+    background: #1a1f36; border-radius: 12px; overflow: hidden;
+    border: 1px solid #2a3350;
+  }
+  .table-header {
+    padding: 14px 20px; font-size: 14px; font-weight: 600; color: #c0c8d8;
+    border-bottom: 1px solid #2a3350; display: flex; justify-content: space-between; align-items: center;
+  }
+  .table-header .count { background: #2a3350; padding: 2px 10px; border-radius: 12px; font-size: 12px; color: #8894a8; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; padding: 10px 20px; color: #5c6678; font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; background: #151929; }
+  td { padding: 10px 20px; border-top: 1px solid #222a42; color: #b0b8c8; }
+  tr:hover td { background: #1f2540; }
+  .empty-row td { text-align: center; color: #4a5268; padding: 30px; }
+  .type-tag { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 500; }
+  .type-tag.tcp { background: rgba(108,140,255,0.15); color: #6c8cff; }
+  .type-tag.http { background: rgba(34,197,94,0.15); color: #22c55e; }
+  .type-tag.udp { background: rgba(245,158,11,0.15); color: #f59e0b; }
+  .type-tag.stcp { background: rgba(168,85,247,0.15); color: #a855f7; }
+  .type-tag.xtcp { background: rgba(239,68,68,0.15); color: #ef4444; }
+
+  /* Footer */
+  footer { text-align: center; color: #4a5268; font-size: 12px; padding: 10px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; animation: pulse 2s infinite; }
+  .dot.on { background: #22c55e; }
+  .dot.off { background: #ef4444; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+
+  /* Login modal */
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.7);
+    display: none; align-items: center; justify-content: center; z-index: 999;
+  }
+  .modal-bg.show { display: flex; }
+  .modal {
+    background: #1a1f36; border-radius: 12px; padding: 28px; width: 320px;
+    border: 1px solid #2a3350;
+  }
+  .modal h3 { font-size: 16px; margin-bottom: 16px; color: #e0e6ed; }
+  .modal input {
+    width: 100%; padding: 10px 12px; margin-bottom: 12px;
+    background: #0f1220; border: 1px solid #2a3350; border-radius: 8px;
+    color: #e0e6ed; font-size: 14px;
+  }
+  .modal input:focus { outline: none; border-color: #6c8cff; }
+  .modal button {
+    width: 100%; padding: 10px; background: #6c8cff; color: #fff;
+    border: none; border-radius: 8px; font-size: 14px; font-weight: 500; cursor: pointer;
+  }
+  .modal button:hover { background: #5a7bef; }
+</style>
+</head>
+<body>
+<div class="container">
+
+<header>
+  <h1><span class="accent">◆</span> Linker Dashboard</h1>
+  <div class="header-right">
+    <span id="ver">v0.1.0</span>
+    <span id="health" class="health-pill checking">检查中</span>
+  </div>
+</header>
+
+<!-- KPI -->
+<div class="kpi-row">
+  <div class="kpi clients">
+    <div class="kpi-label">在线客户端</div>
+    <div class="kpi-value" id="kpi-clients">0</div>
+    <div class="kpi-sub">活跃连接数</div>
+  </div>
+  <div class="kpi proxies">
+    <div class="kpi-label">代理总数</div>
+    <div class="kpi-value" id="kpi-proxies">0</div>
+    <div class="kpi-sub">已注册代理</div>
+  </div>
+  <div class="kpi bin">
+    <div class="kpi-label">入站流量</div>
+    <div class="kpi-value" id="kpi-bin">0 B</div>
+    <div class="kpi-sub" id="kpi-bin-rate">—</div>
+  </div>
+  <div class="kpi bout">
+    <div class="kpi-label">出站流量</div>
+    <div class="kpi-value" id="kpi-bout">0 B</div>
+    <div class="kpi-sub" id="kpi-bout-rate">—</div>
+  </div>
+  <div class="kpi errs">
+    <div class="kpi-label">握手错误</div>
+    <div class="kpi-value" id="kpi-errs">0</div>
+    <div class="kpi-sub">累计</div>
+  </div>
+</div>
+
+<!-- Charts -->
+<div class="charts-row">
+  <div class="chart-card">
+    <div class="chart-title">流量趋势 (每秒)</div>
+    <div class="chart-wrap"><canvas id="chart-bytes"></canvas></div>
+  </div>
+  <div class="chart-card">
+    <div class="chart-title">客户端数量</div>
+    <div class="chart-wrap"><canvas id="chart-clients"></canvas></div>
+  </div>
+</div>
+
+<!-- Tables -->
+<div class="tables-row">
+  <div class="table-card">
+    <div class="table-header">在线客户端 <span class="count" id="clients-count">0</span></div>
+    <table>
+      <thead><tr><th>Session ID</th><th>Client ID</th><th>连接时长</th></tr></thead>
+      <tbody id="clients-body"><tr class="empty-row"><td colspan="3">暂无客户端</td></tr></tbody>
+    </table>
+  </div>
+  <div class="table-card">
+    <div class="table-header">注册代理 <span class="count" id="proxies-count">0</span></div>
+    <table>
+      <thead><tr><th>代理名称</th><th>类型</th><th>端口</th><th>Owner Session</th><th>入/出</th></tr></thead>
+      <tbody id="proxies-body"><tr class="empty-row"><td colspan="5">暂无代理</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<footer>
+  <span class="dot" id="conn-dot"></span><span id="status-text">连接中…</span> · 每 2 秒刷新
+</footer>
+
+</div>
+
+<!-- Auth Modal -->
+<div class="modal-bg" id="auth-modal">
+  <div class="modal">
+    <h3>Dashboard 需要认证</h3>
+    <input id="auth-user" placeholder="用户名" autocomplete="username">
+    <input id="auth-pass" placeholder="密码" type="password" autocomplete="current-password">
+    <button onclick="submitAuth()">登录</button>
+  </div>
+</div>
+
+<script>
+// ---- Util ----
+const $ = id => document.getElementById(id);
+const fmtBytes = n => {
+  if (!n) return '0 B';
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(v >= 10 || i === 0 ? 0 : 1) + ' ' + u[i];
+};
+const fmtRate = n => {
+  if (!n && n !== 0) return '—';
+  return fmtBytes(n) + '/s';
+};
+const fmtDuration = secs => {
+  if (!secs) return '—';
+  const s = Math.floor(secs);
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's';
+  return Math.floor(s/3600) + 'h ' + Math.floor((s%3600)/60) + 'm';
+};
+
+// ---- Auth ----
+let authCreds = null;
+const LS_KEY = 'linkerd_dashboard_auth';
+try {
+  const raw = localStorage.getItem(LS_KEY);
+  if (raw) authCreds = raw;
+} catch(e) {}
+
+function authHeader() {
+  return authCreds ? {'Authorization': 'Basic ' + authCreds} : {};
+}
+function submitAuth() {
+  const u = $('auth-user').value.trim();
+  const p = $('auth-pass').value;
+  if (!u) return;
+  authCreds = btoa(u + ':' + p);
+  try { localStorage.setItem(LS_KEY, authCreds); } catch(e) {}
+  $('auth-modal').classList.remove('show');
+  poll(true);
+}
+
+// ---- API ----
+async function fetchJSON(url) {
+  const r = await fetch(url, {headers: authHeader()});
+  if (r.status === 401) {
+    $('auth-modal').classList.add('show');
+    throw new Error('auth');
+  }
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+// ---- State ----
+const HIST = 60; // 60 samples * 2s = 2min
+const state = {
+  t: [],        // time labels
+  clients: [],
+  bin: [],
+  bout: [],
+  binRate: [],
+  boutRate: [],
+  prevBin: null, prevBout: null, prevT: null,
+  ok: null
+};
+
+// ---- Charts ----
+Chart.defaults.color = '#8894a8';
+Chart.defaults.borderColor = '#2a3350';
+Chart.defaults.font.family = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+
+const chartBytes = new Chart($('chart-bytes'), {
+  type: 'line',
+  data: {
+    labels: state.t,
+    datasets: [
+      { label: '入站 (B/s)', data: state.binRate, borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.15)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 2 },
+      { label: '出站 (B/s)', data: state.boutRate, borderColor: '#a855f7', backgroundColor: 'rgba(168,85,247,0.15)', fill: true, tension: 0.3, pointRadius: 0, borderWidth: 2 }
+    ]
+  },
+  options: {
+    responsive: true, maintainAspectRatio: false,
+    plugins: { legend: { position: 'top', align: 'end', labels: { usePointStyle: true, boxWidth: 6, padding: 16 } } },
+    scales: {
+      x: { grid: { color: '#1e2540' }, ticks: { maxTicksLimit: 6 } },
+      y: { grid: { color: '#1e2540' }, beginAtZero: true, ticks: { callback: v => fmtBytes(v) + '/s' } }
+    },
+    animation: { duration: 300 }
+  }
+});
+
+const chartClients = new Chart($('chart-clients'), {
+  type: 'line',
+  data: {
+    labels: state.t,
+    datasets: [{
+      label: '在线客户端', data: state.clients,
+      borderColor: '#6c8cff', backgroundColor: 'rgba(108,140,255,0.2)',
+      fill: true, tension: 0.3, pointRadius: 0, borderWidth: 2
+    }]
+  },
+  options: {
+    responsive: true, maintainAspectRatio: false,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { grid: { color: '#1e2540' }, ticks: { maxTicksLimit: 6 } },
+      y: { grid: { color: '#1e2540' }, beginAtZero: true, ticks: { stepSize: 1 } }
+    },
+    animation: { duration: 300 }
+  }
+});
+
+// ---- Poll ----
+async function poll(forceAuth) {
+  try {
+    const [status, clients, proxies] = await Promise.all([
+      fetchJSON('/api/status'),
+      fetchJSON('/api/clients').catch(() => []),
+      fetchJSON('/api/proxies').catch(() => [])
+    ]);
+    if (state.ok !== true) {
+      state.ok = true;
+      $('conn-dot').className = 'dot on';
+      $('status-text').textContent = '已连接';
+    }
+    renderStatus(status);
+    renderClients(clients);
+    renderProxies(proxies);
+    updateHistory(status);
+  } catch(e) {
+    if (e.message === 'auth') return;
+    state.ok = false;
+    $('conn-dot').className = 'dot off';
+    $('status-text').textContent = '连接失败: ' + (e.message || '—');
+    $('health').textContent = '离线';
+    $('health').className = 'health-pill err';
+  }
+}
+
+function renderStatus(s) {
+  $('health').textContent = '● 正常';
+  $('health').className = 'health-pill ok';
+  $('ver').textContent = 'v' + s.version;
+
+  $('kpi-clients').textContent = s.clients_connected;
+  $('kpi-proxies').textContent = s.proxies_total;
+  $('kpi-bin').textContent = fmtBytes(s.total_bytes_in);
+  $('kpi-bout').textContent = fmtBytes(s.total_bytes_out);
+  $('kpi-errs').textContent = s.handshake_errors;
+}
+
+function updateHistory(s) {
+  const now = Date.now();
+  const t = new Date(now).toLocaleTimeString('en-GB', {hour12:false});
+
+  // compute rates
+  let binRate = 0, boutRate = 0;
+  if (state.prevBin !== null && state.prevT !== null) {
+    const dt = (now - state.prevT) / 1000;
+    if (dt > 0) {
+      binRate = Math.max(0, (s.total_bytes_in - state.prevBin) / dt);
+      boutRate = Math.max(0, (s.total_bytes_out - state.prevBout) / dt);
+    }
+  }
+  state.prevBin = s.total_bytes_in;
+  state.prevBout = s.total_bytes_out;
+  state.prevT = now;
+
+  state.t.push(t);
+  state.clients.push(s.clients_connected);
+  state.binRate.push(binRate);
+  state.boutRate.push(boutRate);
+
+  if (state.t.length > HIST) {
+    state.t.shift(); state.clients.shift();
+    state.binRate.shift(); state.boutRate.shift();
+  }
+
+  $('kpi-bin-rate').textContent = fmtRate(binRate);
+  $('kpi-bout-rate').textContent = fmtRate(boutRate);
+
+  chartBytes.update('none');
+  chartClients.update('none');
+}
+
+function renderClients(arr) {
+  const body = $('clients-body');
+  $('clients-count').textContent = arr.length;
+  if (!arr.length) { body.innerHTML = '<tr class="empty-row"><td colspan="3">暂无客户端</td></tr>'; return; }
+  const now = Math.floor(Date.now()/1000);
+  body.innerHTML = arr.map(c => `
+    <tr>
+      <td><code>${c.session_id}</code></td>
+      <td>${escapeHtml(c.client_id)}</td>
+      <td>${fmtDuration(now - c.connected_at)}</td>
+    </tr>
+  `).join('');
+}
+
+function renderProxies(arr) {
+  const body = $('proxies-body');
+  $('proxies-count').textContent = arr.length;
+  if (!arr.length) { body.innerHTML = '<tr class="empty-row"><td colspan="5">暂无代理</td></tr>'; return; }
+  body.innerHTML = arr.map(p => `
+    <tr>
+      <td>${escapeHtml(p.proxy_name)}</td>
+      <td><span class="type-tag ${p.proxy_type}">${p.proxy_type.toUpperCase()}</span></td>
+      <td>${p.remote_port || '—'}</td>
+      <td>${p.owner_session_id || '—'}</td>
+      <td>${fmtBytes(p.bytes_in)} / ${fmtBytes(p.bytes_out)}</td>
+    </tr>
+  `).join('');
+}
+
+function escapeHtml(s) {
+  if (!s) return '';
+  return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+// ---- Boot ----
+poll();
+setInterval(poll, 2000);
+
+// Basic auth modal submit on Enter
+$('auth-pass').addEventListener('keydown', e => { if (e.key === 'Enter') submitAuth(); });
+</script>
+</body>
+</html>

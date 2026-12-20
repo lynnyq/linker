@@ -7,7 +7,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, Request, StatusCode, header},
     middleware,
-    response::{IntoResponse, Json, Response},
+    response::{Html, IntoResponse, Json, Response},
     routing::get,
 };
 use linkerd_core::DashboardState;
@@ -125,10 +125,19 @@ pub async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
+// ---- Frontend (嵌入式 HTML) ----
+
+const INDEX_HTML: &str = include_str!("../frontend/index.html");
+
+pub async fn serve_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
 // ---- Router builder ----
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/", get(serve_index))
         .route("/api/status", get(status))
         .route("/api/clients", get(clients))
         .route("/api/proxies", get(proxies))

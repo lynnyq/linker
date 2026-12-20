@@ -47,8 +47,9 @@ token = "your-secret-token-here"
 # key_file = "key.pem"
 
 [dashboard]
-# Web Dashboard (可选)
-addr = "127.0.0.1"
+# Web Dashboard (默认开启，enabled = false 可关闭)
+enabled = true
+addr = "0.0.0.0"
 port = 7002
 # user/password 可选 Basic Auth
 # user = "admin"
@@ -57,7 +58,7 @@ port = 7002
 [metrics]
 # Prometheus metrics (默认开启)
 enabled = true
-addr = "127.0.0.1"
+addr = "0.0.0.0"
 port = 7003
 "#
 }
@@ -97,12 +98,15 @@ async fn main() -> anyhow::Result<()> {
     let server = linkerd_server::Server::new(cfg.clone());
     let dashboard_state = server.dashboard_state();
 
-    #[cfg(feature = "dashboard")]
-    {
+    if cfg.dashboard.enabled {
         let cfg = cfg.clone();
         let state = dashboard_state.clone();
+        info!(
+            bind = %format!("{}:{}", cfg.dashboard.addr, cfg.dashboard.port),
+            auth = cfg.dashboard.user.is_some(),
+            "dashboard starting"
+        );
         tokio::spawn(async move {
-            let auth = cfg.dashboard.user.is_some();
             if let Err(e) = linkerd_dashboard::serve(
                 &cfg.dashboard.addr,
                 cfg.dashboard.port,
@@ -114,10 +118,9 @@ async fn main() -> anyhow::Result<()> {
             {
                 tracing::error!("dashboard error: {e}");
             }
-            if auth {
-                tracing::info!("dashboard auth enabled");
-            }
         });
+    } else {
+        info!("dashboard disabled by config");
     }
 
     // ---- Server main loop ----
