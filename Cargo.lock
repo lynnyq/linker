@@ -698,6 +698,7 @@ dependencies = [
  "linkerd-proxy-tcp",
  "linkerd-proxy-xtcp",
  "linkerd-server",
+ "linkerd-transport-udp",
  "linkerd-yamux",
  "metrics",
  "rand",
@@ -837,12 +838,27 @@ dependencies = [
  "linkerd-proxy-socks",
  "linkerd-proxy-tcp",
  "linkerd-proxy-xtcp",
+ "linkerd-transport-udp",
  "linkerd-yamux",
  "metrics",
  "serde_json",
  "tokio",
  "tracing",
  "yamux",
+]
+
+[[package]]
+name = "linkerd-transport-udp"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "linkerd-config",
+ "linkerd-core",
+ "metrics",
+ "rand",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

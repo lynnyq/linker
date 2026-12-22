@@ -15,6 +15,7 @@ linkerd-core = { path = "../linkerd-core" }
 linkerd-config = { path = "../linkerd-config" }
 linkerd-protocol = { path = "../linkerd-protocol" }
 linkerd-yamux = { path = "../linkerd-yamux" }
+linkerd-transport-udp = { path = "../linkerd-transport-udp" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 linkerd-proxy-http = { path = "../linkerd-proxy-http" }
 linkerd-proxy-xtcp = { path = "../linkerd-proxy-xtcp" }

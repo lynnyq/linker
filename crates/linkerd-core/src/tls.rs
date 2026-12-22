@@ -126,6 +126,18 @@ pub async fn connect_stream(
     server_addr: &str,
     stream: TcpStream,
 ) -> LinkerResult<TlsStream<TcpStream>> {
+    connect_stream_with(connector, server_addr, stream).await
+}
+
+/// 泛型版本：接受任意 `AsyncRead + AsyncWrite`（如 UDP 可靠流），TLS 组合方式不变。
+pub async fn connect_stream_with<S>(
+    connector: &TlsConnector,
+    server_addr: &str,
+    stream: S,
+) -> LinkerResult<TlsStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let server_name = ServerName::try_from(server_addr.to_string())
         .map_err(|e| LinkerError::Tls(format!("invalid server name '{server_addr}': {e}")))?;
     connector.connect(server_name, stream).await.map_err(|e| LinkerError::Tls(e.to_string()))

@@ -212,6 +212,7 @@ message SocksRequest {
   uint64 connection_id = 1;
   string target_addr = 2;   // 域名或 IPv4/IPv6
   uint32 target_port = 3;
+  string proxy_name = 4;    // 发起请求的 SOCKS 代理名（用于流量归因）
 }
 
 message SocksResponse {

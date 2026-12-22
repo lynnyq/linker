@@ -16,7 +16,9 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
+use linkerd_config::ProxyItem;
 use linkerd_config::client::ClientConfig;
+use linkerd_config::transport::TransportMode;
 use linkerd_core::{LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
@@ -25,6 +27,7 @@ use linkerd_protocol::{
     TcpProxyRequest, UdpProxyRequest, XtcpBindRequest,
 };
 use linkerd_proxy_tcp::relay;
+use linkerd_transport_udp::UdpTransportConfig;
 use linkerd_yamux::{YamuxClientConnection, YamuxStream};
 
 /// 简单的 0..=n 抖动
@@ -72,6 +75,44 @@ impl ClientSession {
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
+        // M4: 按 proxy 分流 —— 每个 transport 一条独立会话（TCP 与 UDP 可并存）
+        let default_mode = self.config.common.transport;
+        if self.config.proxies.iter().all(|p| p.transport.is_none()) {
+            return self.run_with_backoff().await;
+        }
+
+        let mut groups: HashMap<TransportMode, Vec<ProxyItem>> = HashMap::new();
+        for proxy in &self.config.proxies {
+            groups.entry(proxy.transport.unwrap_or(default_mode)).or_default().push(proxy.clone());
+        }
+        if groups.len() <= 1 {
+            return self.run_with_backoff().await;
+        }
+
+        let (done_tx, mut done_rx) = mpsc::channel::<LinkerResult<()>>(groups.len().max(1));
+        for (mode, proxies) in groups {
+            let mut cfg = self.config.clone();
+            cfg.common.transport = mode;
+            cfg.proxies = proxies;
+            info!(
+                transport = mode.as_str(),
+                proxies = cfg.proxies.len(),
+                "starting transport session"
+            );
+            let done_tx = done_tx.clone();
+            tokio::spawn(async move {
+                let res = ClientSession::new(cfg).run_with_backoff().await;
+                let _ = done_tx.send(res).await;
+            });
+        }
+        drop(done_tx);
+        match done_rx.recv().await {
+            Some(res) => res,
+            None => Ok(()),
+        }
+    }
+
+    async fn run_with_backoff(&self) -> LinkerResult<()> {
         // 手动指数退避: 1s → 2s → 4s → ... → 上限 60s + 随机抖动
         let mut attempt: u32 = 0;
         const MAX_WAIT_SECS: u64 = 60;
@@ -98,16 +139,37 @@ impl ClientSession {
             let wait = Duration::from_secs(wait_secs.max(1));
             attempt = attempt.saturating_add(1);
 
-            metrics::counter!(linkerd_core::metrics::names::RECONNECT_ATTEMPTS_TOTAL)
-                .increment(1);
+            metrics::counter!(linkerd_core::metrics::names::RECONNECT_ATTEMPTS_TOTAL).increment(1);
             info!(attempt, wait_secs = wait.as_secs(), "backoff: reconnecting in {wait:?}");
             sleep(wait).await;
         }
     }
 
-    async fn connect_and_run(&self) -> LinkerResult<()> {
+    /// 按配置构建隧道底层（TCP 或 UDP 可靠流）；UDP 失败时按配置自动回退
+    async fn build_transport(&self) -> LinkerResult<YamuxClientConnection> {
+        match self.config.common.transport {
+            TransportMode::Tcp => self.connect_tcp().await,
+            TransportMode::Udp => match self.connect_udp().await {
+                Ok(yamux) => {
+                    info!("using udp transport");
+                    Ok(yamux)
+                }
+                Err(e) => {
+                    if self.config.transport.udp.fallback_to_tcp {
+                        warn!(error = %e, "udp transport failed, falling back to tcp");
+                        metrics::counter!("linkerd_transport_fallback_total").increment(1);
+                        self.connect_tcp().await
+                    } else {
+                        Err(e)
+                    }
+                }
+            },
+        }
+    }
+
+    async fn connect_tcp(&self) -> LinkerResult<YamuxClientConnection> {
         let addr = format!("{}:{}", self.config.common.server_addr, self.config.common.server_port);
-        info!("connecting to {addr}");
+        info!(transport = "tcp", "connecting to {addr}");
 
         let tcp = timeout(Duration::from_secs(10), TcpStream::connect(&addr))
             .await
@@ -117,8 +179,7 @@ impl ClientSession {
         // TCP 缓冲区大小交给内核自动调优（sysctl tcp_rmem/tcp_wmem）
         let _ = tcp.set_nodelay(true);
 
-        // TLS wrap（如果启用）
-        let mut yamux = if self.config.common.tls_enable {
+        if self.config.common.tls_enable {
             let connector = linkerd_core::tls::build_connector(
                 self.config.common.ca_file.as_deref(),
                 self.config.common.insecure,
@@ -129,10 +190,44 @@ impl ClientSession {
                 linkerd_core::tls::connect_stream(&connector, &self.config.common.server_addr, tcp)
                     .await?;
             info!("TLS handshake ok");
-            YamuxClientConnection::new(tls_stream)
+            Ok(YamuxClientConnection::new(tls_stream))
         } else {
-            YamuxClientConnection::new(tcp)
-        };
+            Ok(YamuxClientConnection::new(tcp))
+        }
+    }
+
+    async fn connect_udp(&self) -> LinkerResult<YamuxClientConnection> {
+        let addr = format!("{}:{}", self.config.common.server_addr, self.config.common.server_port);
+        let peer: std::net::SocketAddr = addr
+            .parse()
+            .map_err(|e| LinkerError::Config(format!("invalid server addr '{addr}': {e}")))?;
+        let udp_cfg = UdpTransportConfig::from(&self.config.transport.udp);
+        info!(transport = "udp", peer = %peer, "connecting via udp");
+
+        let stream = linkerd_transport_udp::connect(peer, udp_cfg).await?;
+
+        if self.config.common.tls_enable {
+            let connector = linkerd_core::tls::build_connector(
+                self.config.common.ca_file.as_deref(),
+                self.config.common.insecure,
+                self.config.common.cert_file.as_deref(),
+                self.config.common.key_file.as_deref(),
+            )?;
+            let tls_stream = linkerd_core::tls::connect_stream_with(
+                &connector,
+                &self.config.common.server_addr,
+                stream,
+            )
+            .await?;
+            info!("TLS handshake ok (udp)");
+            Ok(YamuxClientConnection::new(tls_stream))
+        } else {
+            Ok(YamuxClientConnection::new(stream))
+        }
+    }
+
+    async fn connect_and_run(&self) -> LinkerResult<()> {
+        let mut yamux = self.build_transport().await?;
 
         let (session_id, mut control) = do_handshake(&mut yamux, &self.config).await?;
 
@@ -233,8 +328,11 @@ impl ClientSession {
                     password: proxy.secret_key.clone(),
                 };
                 let open_tx = yamux.open_tx();
+                let proxy_name = proxy.name.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = linkerd_proxy_socks::start_socks_proxy(socks_cfg, open_tx).await {
+                    if let Err(e) =
+                        linkerd_proxy_socks::start_socks_proxy(socks_cfg, open_tx, proxy_name).await
+                    {
                         warn!("SOCKS proxy listener exited: {e}");
                     }
                 });

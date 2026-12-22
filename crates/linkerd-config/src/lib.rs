@@ -8,9 +8,11 @@ use linkerd_core::LinkerResult;
 pub mod client;
 pub mod interpolate;
 pub mod server;
+pub mod transport;
 
 pub use client::{ClientConfig, ProxyItem};
 pub use server::ServerConfig;
+pub use transport::{FecOptions, PacingOptions, TransportMode, TransportSection, UdpOptions};
 
 /// 加载服务端配置
 pub fn load_server(path: &str) -> LinkerResult<ServerConfig> {

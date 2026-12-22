@@ -5,6 +5,7 @@ members = [
     "crates/linkerd-protocol",
     "crates/linkerd-config",
     "crates/linkerd-yamux",
+    "crates/linkerd-transport-udp",
     "crates/linkerd-server",
     "crates/linkerd-client",
     "crates/linkerd-proxy-tcp",

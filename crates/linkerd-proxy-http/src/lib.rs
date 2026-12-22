@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use linkerd_core::{DashboardState, LinkerResult};
-use linkerd_proxy_tcp::relay;
+use linkerd_proxy_tcp::relay_with_stats;
 use linkerd_yamux::YamuxStream;
 
 // ============================================================================
@@ -192,10 +192,8 @@ async fn handle_http_connection(
 
     info!(peer = %peer, host, proxy = %entry.proxy_name, "http ingress routing");
 
-    let (ab, ba) = relay(yamux_stream, ext_stream).await?;
-    if let Some(d) = &dashboard {
-        d.add_relay_bytes(&entry.proxy_name, ab, ba).await;
-    }
+    // yamux = 客户端侧，ext_stream = 外部 HTTP 用户 → 外部→隧道计为入站
+    let _ = relay_with_stats(yamux_stream, ext_stream, dashboard, &entry.proxy_name, false).await?;
     Ok(())
 }
 

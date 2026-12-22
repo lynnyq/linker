@@ -3,7 +3,11 @@
 //! 数据流:
 //! 外部用户 ──▶ Server:public_port ──▶ yamux stream ──▶ Client ──▶ local_port
 
-use linkerd_core::LinkerResult;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use linkerd_core::{DashboardState, LinkerResult};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::warn;
 
@@ -42,7 +46,32 @@ impl TcpProxyConfig {
 ///
 /// 自动打点 Prometheus metrics:
 ///   - linkerd_relay_bytes_total
-pub async fn relay<A, B>(mut a: A, mut b: B) -> LinkerResult<(u64, u64)>
+pub async fn relay<A, B>(a: A, b: B) -> LinkerResult<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_with_stats(a, b, None, "", false).await
+}
+
+/// 带 Dashboard 实时统计的双向转发
+///
+/// 与 [`relay`] 的区别：
+///   - 传输过程中每 1 秒把增量字节写入 `DashboardState`，长连接也能实时看到流量
+///   - `inbound_is_a` 决定方向语义：
+///     * `true`  → a 是外部连接（如 STCP visitor），a→b 计为入站
+///     * `false` → b 是外部连接（如 TCP/HTTP/SOCKS），b→a 计为入站
+///
+/// 入站/出站统一按“Server 视角”定义：
+///   - 入站 = 外部 → 隧道
+///   - 出站 = 隧道 → 外部
+pub async fn relay_with_stats<A, B>(
+    mut a: A,
+    mut b: B,
+    dashboard: Option<DashboardState>,
+    proxy_name: &str,
+    inbound_is_a: bool,
+) -> LinkerResult<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -50,11 +79,55 @@ where
     let (mut a_read, mut a_write) = tokio::io::split(&mut a);
     let (mut b_read, mut b_write) = tokio::io::split(&mut b);
 
-    // 用 64KB 大 buffer 替代 tokio 默认 8KB
-    let ab = copy_with_buffer(&mut a_read, &mut b_write, RELAY_BUFFER_SIZE);
-    let ba = copy_with_buffer(&mut b_read, &mut a_write, RELAY_BUFFER_SIZE);
+    // 双向字节计数器：copy task 每读一次就累加，供 Dashboard 周期读取
+    let ab_counter = Arc::new(AtomicU64::new(0));
+    let ba_counter = Arc::new(AtomicU64::new(0));
 
-    let (ab_res, ba_res) = tokio::join!(ab, ba);
+    let ab = copy_with_buffer(&mut a_read, &mut b_write, RELAY_BUFFER_SIZE, Some(&ab_counter));
+    let ba = copy_with_buffer(&mut b_read, &mut a_write, RELAY_BUFFER_SIZE, Some(&ba_counter));
+
+    let mut last_ab = 0u64;
+    let mut last_ba = 0u64;
+
+    // 用独立作用域包住 copies，保证 copy future 在这里 drop，
+    // 释放 a_write / b_write 的可变借用后才能做 shutdown。
+    let (ab_res, ba_res) = {
+        let copies = async { tokio::join!(ab, ba) };
+        tokio::pin!(copies);
+        match &dashboard {
+            Some(d) => {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        res = &mut copies => break res,
+                        _ = ticker.tick() => {
+                            report_relay_delta(
+                                d, proxy_name, &ab_counter, &ba_counter,
+                                &mut last_ab, &mut last_ba, inbound_is_a,
+                            ).await;
+                        }
+                    }
+                }
+            }
+            None => copies.await,
+        }
+    };
+
+    // 收尾：把最后一次 tick 之后产生的字节补齐，避免漏统计
+    if let Some(d) = &dashboard {
+        report_relay_delta(
+            d,
+            proxy_name,
+            &ab_counter,
+            &ba_counter,
+            &mut last_ab,
+            &mut last_ba,
+            inbound_is_a,
+        )
+        .await;
+    }
+
     let ab = ab_res?;
     let ba = ba_res?;
 
@@ -72,9 +145,42 @@ where
     Ok((ab, ba))
 }
 
+/// 把上次上报之后新增的字节写入 Dashboard（入站/出站按 `inbound_is_a` 换算）
+#[allow(clippy::too_many_arguments)]
+async fn report_relay_delta(
+    dashboard: &DashboardState,
+    proxy_name: &str,
+    ab_counter: &AtomicU64,
+    ba_counter: &AtomicU64,
+    last_ab: &mut u64,
+    last_ba: &mut u64,
+    inbound_is_a: bool,
+) {
+    let cur_ab = ab_counter.load(Ordering::Relaxed);
+    let cur_ba = ba_counter.load(Ordering::Relaxed);
+    let delta_ab = cur_ab.saturating_sub(*last_ab);
+    let delta_ba = cur_ba.saturating_sub(*last_ba);
+    *last_ab = cur_ab;
+    *last_ba = cur_ba;
+
+    if delta_ab == 0 && delta_ba == 0 {
+        return;
+    }
+    let (bytes_in, bytes_out) =
+        if inbound_is_a { (delta_ab, delta_ba) } else { (delta_ba, delta_ab) };
+    dashboard.add_relay_bytes(proxy_name, bytes_in, bytes_out).await;
+}
+
 /// 带自定义 buffer 大小的 copy：reader → writer
 /// 替代 tokio::io::copy 默认 8KB buffer
-async fn copy_with_buffer<R, W>(reader: &mut R, writer: &mut W, buf_size: usize) -> std::io::Result<u64>
+///
+/// `counter` 非空时每转发一块就累加，供上层实时上报流量统计。
+async fn copy_with_buffer<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    buf_size: usize,
+    counter: Option<&AtomicU64>,
+) -> std::io::Result<u64>
 where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
@@ -90,6 +196,9 @@ where
         }
         writer.write_all(&buf[..n]).await?;
         total += n as u64;
+        if let Some(c) = counter {
+            c.fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
     Ok(total)
 }

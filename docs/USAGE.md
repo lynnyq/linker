@@ -17,11 +17,12 @@
 9. [XTCP 代理（P2P 穿透）](#9-xtcp-代理p2p-穿透)
 10. [SOCKS5 出站代理](#10-socks5-出站代理)
 11. [TLS / mTLS 加密](#11-tls--mtls-加密)
-12. [Dashboard & Metrics](#12-dashboard--metrics)
-13. [环境变量与 .env](#13-环境变量与-env)
-14. [CLI 命令速查](#14-cli-命令速查)
-15. [故障排查](#15-故障排查)
-16. [协议类型对比](#16-协议类型对比)
+12. [隧道传输方式：TCP / UDP](#12-隧道传输方式tcp--udp)
+13. [Dashboard & Metrics](#13-dashboard--metrics)
+14. [环境变量与 .env](#14-环境变量与-env)
+15. [CLI 命令速查](#15-cli-命令速查)
+16. [故障排查](#16-故障排查)
+17. [协议类型对比](#17-协议类型对比)
 
 ---
 
@@ -1028,7 +1029,141 @@ chown -R linkerd:linkerd /etc/linkerd/
 
 ---
 
-## 12. Dashboard & Metrics
+## 12. 隧道传输方式：TCP / UDP
+
+client ↔ server 这一段隧道支持两种底层传输，**默认仍是 TCP，行为与旧版本完全一致**。
+当链路存在稳定丢包（例如跨境 12% 随机丢包）时，TCP 会被 cwnd/RTO 压到 0.5 Mbps 级别，
+此时可以切换到 UDP 传输层（自带选择性重传 / FEC / pacing）。
+
+> 代理类型（tcp / udp / http / stcp / xtcp / socks）与 TLS、yamux 全部不变，
+> 切换只影响 client↔server 之间的承载方式。
+
+### 何时该用 UDP
+
+| 链路特征 | 建议 |
+|---|---|
+| 无丢包 / 丢包 < 1%（同机房、专线） | 保持 `tcp`（默认） |
+| 稳定随机丢包 5%~20%，带宽充足 | `udp`（可选开 FEC / pacing） |
+| UDP 被运营商或防火墙阻断 | 保持 `tcp`；开了 `udp` 也会自动回退 |
+
+### 配置示例
+
+server.toml：
+
+```toml
+[common]
+bind_addr = "0.0.0.0"
+bind_port = 7000
+token = "your-token"
+transport = "udp"          # 选 udp 时 TCP 端口仍会监听（作为 client 回退通道）
+
+[transport.udp]
+mtu = 1200                 # 单包 MTU，默认 1200（规避 PPPoE/VPN 的 PMTU 黑洞）
+window = 4194304           # 接收窗口，默认 4 MiB
+keepalive_ms = 15000       # 保活间隔
+handshake_timeout_ms = 5000
+
+[transport.udp.fec]
+enabled = false            # 分组冗余，丢包链路建议 true
+data_shards = 8
+parity_shards = 2
+adaptive = true            # 按实测丢包自适应冗余比
+
+[transport.udp.pacing]
+enabled = false            # 按交付速率限速发送，默认关闭
+max_rate_mbps = 100
+gain = 1.25
+```
+
+client.toml：
+
+```toml
+[common]
+server_addr = "1.2.3.4"
+server_port = 7000
+token = "your-token"
+transport = "udp"
+
+[transport.udp]
+fallback_to_tcp = true      # UDP 握手失败自动回退 TCP（默认 true）
+
+[transport.udp.fec]
+enabled = true
+```
+
+### 字段说明（`[transport.udp]`）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `mtu` | 1200 | 单包大小，取值 576~1500 |
+| `window` | 4 MiB | 接收缓冲窗口，最小 64 KiB |
+| `keepalive_ms` | 15000 | 空闲保活间隔（同时维持 NAT 映射） |
+| `handshake_timeout_ms` | 5000 | UDP 握手超时 |
+| `fallback_to_tcp` | true | 握手失败时自动改用 TCP |
+| `fec.enabled` | false | 是否开启分组冗余 |
+| `fec.data_shards` / `parity_shards` | 8 / 2 | 每组数据段 / 冗余段数，要求 `parity < data` |
+| `fec.adaptive` | true | 依据实测丢包率自动调整冗余比 |
+| `pacing.enabled` | false | 是否开启发送节奏控制 |
+| `pacing.max_rate_mbps` | 100 | 发送速率硬上限 |
+| `pacing.gain` | 1.25 | 速率增益（相对交付速率估计） |
+
+启动时校验失败会直接报错（`linker-server --dry-run` / `linker-client --dry-run` 可提前验证）。
+
+### 单个 proxy 单独走 UDP（双会话）
+
+client 可以同时保持 TCP 与 UDP 两条会话，按 proxy 分流：
+
+```toml
+[common]
+transport = "tcp"          # 默认通道
+
+[[proxies]]
+name = "rdp"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 3389
+remote_port = 13389
+transport = "udp"          # 该代理单独走 UDP 会话
+```
+
+### 观测指标
+
+| 指标 | 说明 |
+|---|---|
+| `linkerd_transport_udp_tx_bytes_total` / `rx_bytes_total` | UDP 隧道收发字节 |
+| `linkerd_transport_udp_retransmits_total` | 重传次数（≈ 丢包量） |
+| `linkerd_transport_udp_rtt_ms` | 平滑 RTT |
+| `linkerd_transport_udp_loss_ratio` | 估计丢包率 |
+| `linkerd_transport_udp_delivery_mbps` | 交付速率估计 |
+| `linkerd_transport_fec_recovered_total` | FEC 免重传恢复的段数 |
+| `linkerd_transport_fallback_total` | UDP 失败回退 TCP 的次数 |
+
+### 本地实测（loopback + 丢包模拟器，release 构建）
+
+| 场景 | 结果 |
+|---|---|
+| 无损、8 MiB 单流 | ≈ 29 MiB/s（245 Mbps） |
+| 12% 丢包 / 170ms 单向延迟 | ≈ 10.6 Mbps（TCP 基线 ≈ 0.5 Mbps） |
+| 12% 丢包 + FEC(8:2) | 约为不开 FEC 的 1.3~2.2 倍（随 RTO 相位波动） |
+| 12% 丢包 + pacing(10 Mbps) | 实测 ≈ 1.8 Mbps（限速生效，按交付速率自适应） |
+
+复现命令：
+
+```bash
+cargo test -p linkerd-transport-udp --release --test transport -- --nocapture --test-threads=1
+```
+
+### 安全与回退
+
+- UDP 包头不参与认证，但载荷仍然跑在现有 TLS / token 握手之下；伪造包头最多造成重传或掉线
+- 关闭 `transport`（即保持 `tcp`）不会绑定 UDP 端口，行为与旧版本一致
+- `fallback_to_tcp = true` 时，UDP 握手失败会打 WARN 日志并自动改走 TCP
+
+设计细节见 [UDP_TRANSPORT.md](./UDP_TRANSPORT.md)，实施与验收数据见 [UDP_TRANSPORT_PLAN.md](./UDP_TRANSPORT_PLAN.md)。
+
+---
+
+## 13. Dashboard & Metrics
 
 ### Dashboard 访问
 
@@ -1114,7 +1249,7 @@ enabled = false
 
 ---
 
-## 13. 环境变量与 .env
+## 14. 环境变量与 .env
 
 ### 环境变量插值
 
@@ -1145,7 +1280,7 @@ export LINKER_TOKEN=abc123
 
 ---
 
-## 14. CLI 命令速查
+## 15. CLI 命令速查
 
 ### linkerd-server
 
@@ -1185,7 +1320,7 @@ OPTIONS:
 
 ---
 
-## 15. 故障排查
+## 16. 故障排查
 
 ### 常见问题速查表
 
@@ -1241,7 +1376,7 @@ cargo build --release --bin linkerd-server && \
 
 ---
 
-## 16. 协议类型对比
+## 17. 协议类型对比
 
 | 维度 | TCP | UDP | HTTP | STCP | XTCP | **SOCKS5** |
 |---|---|---|---|---|---|---|

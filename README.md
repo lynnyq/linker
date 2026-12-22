@@ -239,6 +239,8 @@ Options:
 | [BUILD.md](docs/BUILD.md) | Cargo features、release profile、交叉编译、体积优化 |
 | [DEPLOYMENT.md](docs/DEPLOYMENT.md) | 生产部署：systemd、Docker、TLS 证书、监控 |
 | [PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 项目规范：代码风格、命名约定、错误处理、CI |
+| [UDP_TRANSPORT.md](docs/UDP_TRANSPORT.md) | UDP 传输层设计：包格式、ARQ、FEC、pacing、配置与改动清单 |
+| [UDP_TRANSPORT_PLAN.md](docs/UDP_TRANSPORT_PLAN.md) | UDP 传输层实施计划：阶段划分、任务清单、验收标准、风险控制 |
 
 ---
 

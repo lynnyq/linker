@@ -1,11 +1,17 @@
 use linkerd_core::{LinkerError, LinkerResult};
 use serde::Deserialize;
 
+use crate::transport::{TransportMode, TransportSection};
+
 /// 服务端配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     #[serde(default)]
     pub common: Common,
+
+    /// 根级 `[transport]` 表（`[transport.udp]` 子表）
+    #[serde(default)]
+    pub transport: TransportSection,
 
     #[serde(default)]
     pub dashboard: DashboardConfig,
@@ -31,6 +37,10 @@ pub struct Common {
     /// 是否开启 mTLS 双向证书验证
     #[serde(default)]
     pub mtls_enable: bool,
+    /// 隧道传输方式：tcp（默认）/ udp
+    /// 选 udp 时服务端同时监听 TCP（作为 client 回退通道）
+    #[serde(default)]
+    pub transport: TransportMode,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,6 +119,9 @@ impl ServerConfig {
     pub fn validate(&self) -> LinkerResult<()> {
         if self.common.bind_port == 0 {
             return Err(LinkerError::Config("bind_port must not be 0".into()));
+        }
+        if self.common.transport == TransportMode::Udp {
+            self.transport.udp.validate()?;
         }
         Ok(())
     }

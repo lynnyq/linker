@@ -1,11 +1,17 @@
 use linkerd_core::{LinkerError, LinkerResult};
 use serde::Deserialize;
 
+use crate::transport::{TransportMode, TransportSection};
+
 /// 客户端配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClientConfig {
     #[serde(default)]
     pub common: Common,
+
+    /// 根级 `[transport]` 表（`[transport.udp]` 子表）
+    #[serde(default)]
+    pub transport: TransportSection,
 
     #[serde(default)]
     pub proxies: Vec<ProxyItem>,
@@ -28,6 +34,9 @@ pub struct Common {
     /// client 证书文件（mTLS）
     pub cert_file: Option<String>,
     pub key_file: Option<String>,
+    /// 隧道传输方式：tcp（默认）/ udp
+    #[serde(default)]
+    pub transport: TransportMode,
 }
 
 fn default_server_port() -> u16 {
@@ -46,6 +55,8 @@ pub struct ProxyItem {
     #[serde(default)]
     pub custom_domains: Vec<String>,
     pub secret_key: Option<String>,
+    /// 该 proxy 单独指定传输方式（可选，覆盖 `[common] transport`）
+    pub transport: Option<TransportMode>,
 }
 
 fn default_local_ip() -> String {
@@ -70,12 +81,18 @@ impl ClientConfig {
         if self.common.server_port == 0 {
             return Err(LinkerError::Config("server_port must not be 0".into()));
         }
+        if self.common.transport == TransportMode::Udp {
+            self.transport.udp.validate()?;
+        }
         for proxy in &self.proxies {
             if proxy.name.is_empty() {
                 return Err(LinkerError::Config("proxy name must not be empty".into()));
             }
             if proxy.proxy_type.is_empty() {
                 return Err(LinkerError::Config(format!("proxy '{}' missing type", proxy.name)));
+            }
+            if proxy.transport == Some(TransportMode::Udp) {
+                self.transport.udp.validate()?;
             }
         }
         Ok(())

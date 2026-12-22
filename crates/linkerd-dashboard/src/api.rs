@@ -30,8 +30,7 @@ async fn auth_middleware(
     next: middleware::Next,
 ) -> Response {
     // 没有配置 user/password → 跳过
-    let (Some(expected_user), Some(expected_pass)) =
-        (state.user.as_ref(), state.password.as_ref())
+    let (Some(expected_user), Some(expected_pass)) = (state.user.as_ref(), state.password.as_ref())
     else {
         return next.run(req).await;
     };

@@ -1,0 +1,27 @@
+[package]
+name = "linkerd-transport-udp"
+description = "Reliable UDP transport (ARQ + FEC + pacing) for linker client/server tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+linkerd-core = { path = "../linkerd-core" }
+linkerd-config = { path = "../linkerd-config" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+bytes = { workspace = true }
+rand = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rand = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }

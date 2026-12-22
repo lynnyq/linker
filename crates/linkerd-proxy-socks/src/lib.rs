@@ -17,14 +17,14 @@
 //!   - 默认绑定 127.0.0.1:1080，只允许本机应用访问
 //!   - 可以配置 SOCKS 用户名/密码认证（可选）
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use linkerd_core::LinkerResult;
+use linkerd_core::{DashboardState, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
 use linkerd_protocol::{Message, SocksRequest, SocksResponse};
-use linkerd_proxy_tcp::relay;
+use linkerd_proxy_tcp::{relay, relay_with_stats};
 use linkerd_yamux::YamuxStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -32,9 +32,8 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 /// Client 开 yamux stream 的请求通道（和 linkerd-yamux 保持一致的类型别名）
-pub type OpenSender = mpsc::Sender<
-    tokio::sync::oneshot::Sender<Result<YamuxStream, yamux::ConnectionError>>,
->;
+pub type OpenSender =
+    mpsc::Sender<tokio::sync::oneshot::Sender<Result<YamuxStream, yamux::ConnectionError>>>;
 
 static CONN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -91,11 +90,7 @@ pub struct SocksConfig {
 
 impl Default for SocksConfig {
     fn default() -> Self {
-        SocksConfig {
-            bind_addr: "127.0.0.1:1080".to_string(),
-            username: None,
-            password: None,
-        }
+        SocksConfig { bind_addr: "127.0.0.1:1080".to_string(), username: None, password: None }
     }
 }
 
@@ -106,10 +101,11 @@ impl Default for SocksConfig {
 pub async fn start_socks_proxy(
     config: SocksConfig,
     open_tx: OpenSender,
+    proxy_name: String,
 ) -> LinkerResult<()> {
     let listener = TcpListener::bind(&config.bind_addr).await?;
     let addr = listener.local_addr()?;
-    info!("SOCKS5 proxy listening on {addr}");
+    info!("SOCKS5 proxy listening on {addr} (proxy={proxy_name})");
 
     // 连接上限 2048
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(2048));
@@ -136,9 +132,10 @@ pub async fn start_socks_proxy(
 
         let open_tx = open_tx.clone();
         let config = config.clone();
+        let proxy_name = proxy_name.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_socks_client(client_stream, open_tx, config).await {
+            if let Err(e) = handle_socks_client(client_stream, open_tx, config, proxy_name).await {
                 warn!("SOCKS client handler error: {e}");
             }
         });
@@ -153,6 +150,7 @@ async fn handle_socks_client(
     mut client: tokio::net::TcpStream,
     open_tx: OpenSender,
     config: SocksConfig,
+    proxy_name: String,
 ) -> LinkerResult<()> {
     // ---- Phase 1: SOCKS5 认证协商 ----
     let (need_auth, method) = match negotiate_auth(&mut client, &config).await {
@@ -193,6 +191,7 @@ async fn handle_socks_client(
         connection_id,
         target_addr: target_addr.clone(),
         target_port: target_port as u32,
+        proxy_name,
     };
 
     let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
@@ -257,8 +256,12 @@ async fn handle_socks_client(
     // relay yamux stream ↔ 本地应用 TCP stream
     match relay(ys, client).await {
         Ok((ab, ba)) => {
-            info!(bytes_in = ab, bytes_out = ba, target = format!("{}:{}", target_addr, target_port),
-                "SOCKS relay closed");
+            info!(
+                bytes_in = ab,
+                bytes_out = ba,
+                target = format!("{}:{}", target_addr, target_port),
+                "SOCKS relay closed"
+            );
         }
         Err(e) => warn!("SOCKS relay error: {e}"),
     }
@@ -306,17 +309,9 @@ async fn negotiate_auth(
     // 选择认证方法
     let need_auth = config.username.is_some();
     let chosen_method = if need_auth {
-        if methods.contains(&AUTH_USER_PASS) {
-            AUTH_USER_PASS
-        } else {
-            AUTH_NONE_ACCEPTABLE
-        }
+        if methods.contains(&AUTH_USER_PASS) { AUTH_USER_PASS } else { AUTH_NONE_ACCEPTABLE }
     } else {
-        if methods.contains(&AUTH_NO_AUTH) {
-            AUTH_NO_AUTH
-        } else {
-            AUTH_NONE_ACCEPTABLE
-        }
+        if methods.contains(&AUTH_NO_AUTH) { AUTH_NO_AUTH } else { AUTH_NONE_ACCEPTABLE }
     };
 
     if chosen_method == AUTH_NONE_ACCEPTABLE {
@@ -367,11 +362,7 @@ async fn do_username_password_auth(
     let reply: [u8; 2] = [0x01, if auth_ok { 0x00 } else { 0x01 }];
     client.write_all(&reply).await?;
 
-    if auth_ok {
-        Ok(())
-    } else {
-        Err(linkerd_core::LinkerError::Auth("socks auth failed".into()))
-    }
+    if auth_ok { Ok(()) } else { Err(linkerd_core::LinkerError::Auth("socks auth failed".into())) }
 }
 
 /// SOCKS5 Phase 2: 解析 CONNECT 请求
@@ -493,9 +484,11 @@ async fn send_reply(client: &mut tokio::net::TcpStream, reply_code: u8) {
 pub async fn handle_socks_request(
     yamux_stream: YamuxStream,
     req: SocksRequest,
+    dashboard: Option<DashboardState>,
 ) -> LinkerResult<()> {
     let target = format!("{}:{}", req.target_addr, req.target_port);
-    info!(target = %target, connection_id = req.connection_id, "SOCKS request: connecting target");
+    info!(target = %target, connection_id = req.connection_id, proxy = %req.proxy_name,
+        "SOCKS request: connecting target");
 
     // Server connect 目标
     let target_stream = match tokio::time::timeout(
@@ -555,17 +548,18 @@ pub async fn handle_socks_request(
         })
         .await;
 
-    // relay: yamux (client side) ↔ target TCP
-    let ys = framed.into_inner();
-
     // 注意: 这里不需要像 Client 侧那样写 SOCKS_INIT
     // 因为这个 stream 是 Client 主动开的 outbound，Server 是 inbound
     // yamux SYN 帧已经由 Client open_stream() 自动触发了
     // 那个"必须立即写数据"的坑只影响 Server 方向的 outbound stream
+    let ys = framed.into_inner();
 
-    match relay(ys, target_stream).await {
+    // relay: yamux (client side) ↔ target TCP
+    // yamux = 隧道，target = 外部网络 → target→yamux 计为入站
+    match relay_with_stats(ys, target_stream, dashboard, &req.proxy_name, false).await {
         Ok((ab, ba)) => {
-            info!(bytes_in = ab, bytes_out = ba, target = %target, "SOCKS server relay closed");
+            info!(bytes_in = ba, bytes_out = ab, target = %target,
+                "SOCKS server relay closed");
         }
         Err(e) => warn!(target = %target, "SOCKS server relay error: {e}"),
     }

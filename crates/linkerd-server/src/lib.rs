@@ -16,6 +16,7 @@ use tokio::sync::{Notify, RwLock, mpsc};
 use tracing::{error, info, warn};
 
 use linkerd_config::server::ServerConfig;
+use linkerd_config::transport::TransportMode;
 use linkerd_core::{DashboardState, LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
@@ -24,9 +25,10 @@ use linkerd_protocol::{
     StcpProxyRequest,
 };
 use linkerd_proxy_http::{HttpRouteTableV2, RouteEntry};
+use linkerd_transport_udp::{UdpListener, UdpStream, UdpTransportConfig};
 use linkerd_yamux::YamuxServerConnection;
 
-use linkerd_proxy_tcp::relay;
+use linkerd_proxy_tcp::relay_with_stats;
 
 static SESSION_COUNTER: AtomicU32 = AtomicU32::new(1);
 
@@ -44,10 +46,7 @@ static PROXY_TASK_REGISTRY: std::sync::LazyLock<std::sync::Mutex<HashMap<u32, Pr
 /// 注册 proxy listener task，自动 abort 同名旧 task 防止覆盖泄漏
 fn register_proxy_task(session_id: u32, proxy_name: String, handle: tokio::task::JoinHandle<()>) {
     let mut reg = PROXY_TASK_REGISTRY.lock().expect("registry poisoned");
-    let old = reg
-        .entry(session_id)
-        .or_default()
-        .insert(proxy_name, handle);
+    let old = reg.entry(session_id).or_default().insert(proxy_name, handle);
     if let Some(old_handle) = old {
         old_handle.abort();
     }
@@ -55,12 +54,13 @@ fn register_proxy_task(session_id: u32, proxy_name: String, handle: tokio::task:
 
 fn unregister_session_proxy_tasks(session_id: u32) -> Vec<(String, tokio::task::JoinHandle<()>)> {
     let mut reg = PROXY_TASK_REGISTRY.lock().expect("registry poisoned");
-    reg.remove(&session_id)
-        .map(|m| m.into_iter().collect())
-        .unwrap_or_default()
+    reg.remove(&session_id).map(|m| m.into_iter().collect()).unwrap_or_default()
 }
 
-fn unregister_single_proxy_task(session_id: u32, proxy_name: &str) -> Option<tokio::task::JoinHandle<()>> {
+fn unregister_single_proxy_task(
+    session_id: u32,
+    proxy_name: &str,
+) -> Option<tokio::task::JoinHandle<()>> {
     let mut reg = PROXY_TASK_REGISTRY.lock().expect("registry poisoned");
     reg.get_mut(&session_id).and_then(|m| m.remove(proxy_name))
 }
@@ -171,11 +171,64 @@ impl Server {
         let dashboard = self.dashboard.clone();
         let shutdown = self.shutdown.clone();
 
+        // UDP 传输开关：与 TCP 主端口同号（UDP/TCP 端口空间独立）
+        let mut udp_listener = if self.config.common.transport == TransportMode::Udp {
+            let udp_port = self.config.common.bind_udp_port.unwrap_or(self.config.common.bind_port);
+            let udp_addr = format!("{}:{}", self.config.common.bind_addr, udp_port)
+                .parse()
+                .map_err(|e| LinkerError::Config(format!("invalid udp bind addr: {e}")))?;
+            let udp_cfg = UdpTransportConfig::from(&self.config.transport.udp);
+            let listener = UdpListener::bind(udp_addr, udp_cfg)?;
+            info!(bind = %listener.local_addr(), "udp transport listener ready");
+            Some(listener)
+        } else {
+            None
+        };
+
         loop {
             tokio::select! {
                 _ = shutdown.notified() => {
                     info!("shutdown signal received, stopping accept loop");
                     break;
+                }
+                udp_accepted = async {
+                    match udp_listener.as_mut() {
+                        Some(listener) => listener.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let (stream, peer) = match udp_accepted {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("udp accept error: {e}");
+                            continue;
+                        }
+                    };
+                    info!("new udp session from {peer}");
+
+                    let token = token.clone();
+                    let http_routes = http_routes.clone();
+                    let stcp_registry = stcp_registry.clone();
+                    let udp_registry = udp_registry.clone();
+                    let dashboard = dashboard.clone();
+                    let tls_acceptor = tls_acceptor.clone();
+
+                    tokio::spawn(async move {
+                        let yamux = wrap_udp_session(stream, tls_acceptor, peer).await;
+                        let Some(yamux) = yamux else { return };
+                        if let Err(e) = handle_session(
+                            yamux,
+                            token.as_deref(),
+                            Some(http_routes),
+                            Some(stcp_registry),
+                            Some(udp_registry),
+                            Some(dashboard),
+                        )
+                        .await
+                        {
+                            warn!("udp session error from {peer}: {e}");
+                        }
+                    });
                 }
                 accept_res = listener.accept() => {
                     let (stream, peer) = match accept_res {
@@ -237,6 +290,24 @@ impl Server {
 
 // ---- 每个 client 一个 session ----
 
+/// UDP 会话 → 可选 TLS → yamux（TLS 组合方式与 TCP 路径完全一致）
+async fn wrap_udp_session(
+    stream: UdpStream,
+    tls_acceptor: Option<Arc<linkerd_core::tls::TlsAcceptor>>,
+    peer: std::net::SocketAddr,
+) -> Option<YamuxServerConnection> {
+    match tls_acceptor {
+        Some(acceptor) => match acceptor.accept(stream).await {
+            Ok(tls_stream) => Some(YamuxServerConnection::new(tls_stream)),
+            Err(e) => {
+                warn!("TLS handshake failed from {peer} (udp): {e}");
+                None
+            }
+        },
+        None => Some(YamuxServerConnection::new(stream)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_session(
     mut yamux: YamuxServerConnection,
@@ -259,8 +330,7 @@ pub async fn handle_session(
             if let Some(d) = &dashboard {
                 d.inc_handshake_error();
             }
-            metrics::counter!(linkerd_core::metrics::names::HANDSHAKE_ERRORS_TOTAL)
-                .increment(1);
+            metrics::counter!(linkerd_core::metrics::names::HANDSHAKE_ERRORS_TOTAL).increment(1);
             HandshakeResponse {
                 session_id: 0,
                 server_capabilities: vec![],
@@ -551,8 +621,9 @@ pub async fn handle_session(
             inbound_res = yamux.accept_stream() => {
                 match inbound_res {
                     Ok(stream) => {
+                        let dashboard = dashboard.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client_inbound_stream(stream).await {
+                            if let Err(e) = handle_client_inbound_stream(stream, dashboard).await {
                                 warn!("client inbound stream handler error: {e}");
                             }
                         });
@@ -674,7 +745,8 @@ async fn handle_register_proxy(
             Ok((true, 0, String::new(), String::new()))
         }
         "udp" => {
-            let port = setup_udp_proxy(session_id, open_tx.clone(), udp_registry, req).await?;
+            let port =
+                setup_udp_proxy(session_id, open_tx.clone(), udp_registry, req, dashboard).await?;
             Ok((true, port, String::new(), String::new()))
         }
         "tcp" => {
@@ -694,17 +766,15 @@ async fn handle_register_proxy(
 
 /// HTTP ingress 后台 task 的 JoinHandle
 /// 不用 OnceLock — ingress 崩了可以重启
-static HTTP_INGRESS_HANDLE: std::sync::LazyLock<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+static HTTP_INGRESS_HANDLE: std::sync::LazyLock<
+    std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
 async fn ensure_http_ingress_started(routes: HttpRouteTableV2, dashboard: Option<DashboardState>) {
     let mut guard = HTTP_INGRESS_HANDLE.lock().expect("ingress handle poisoned");
 
     // 检查现有 ingress 是否还活着（JoinHandle::is_finished()）
-    let need_start = guard
-        .as_ref()
-        .map(|h| h.is_finished())
-        .unwrap_or(true);
+    let need_start = guard.as_ref().map(|h| h.is_finished()).unwrap_or(true);
 
     if !need_start {
         return;
@@ -883,11 +953,9 @@ async fn handle_external_connect(
     framed.send(&msg).await?;
 
     let ys = framed.into_inner();
-    let (ab, ba) = relay(ys, ext_stream).await?;
-    info!(bytes_in = ab, bytes_out = ba, proxy = %proxy_name, "relay closed");
-    if let Some(d) = &dashboard {
-        d.add_relay_bytes(proxy_name, ab, ba).await;
-    }
+    // ys = 客户端侧（隧道），ext_stream = 外部用户 → 外部→隧道计为入站
+    let (ab, ba) = relay_with_stats(ys, ext_stream, dashboard, proxy_name, false).await?;
+    info!(bytes_in = ba, bytes_out = ab, proxy = %proxy_name, "relay closed");
     Ok(())
 }
 
@@ -1035,11 +1103,10 @@ async fn handle_stcp_visitor(
     let visitor_stream = open_yamux_stream(&visitor_open_tx).await?;
 
     // 2. owner yamux outbound stream（用已有的 entry.open_tx）
-    let owner_stream = open_yamux_stream(&entry.open_tx).await
-        .map_err(|e| {
-            warn!("stcp: owner stream open failed (visitor stream will also close): {e}");
-            e
-        })?;
+    let owner_stream = open_yamux_stream(&entry.open_tx).await.map_err(|e| {
+        warn!("stcp: owner stream open failed (visitor stream will also close): {e}");
+        e
+    })?;
 
     // 关键：open outbound 后立即写数据，触发 TCP READABLE 让对方 poll_next_inbound 前进
     use tokio::io::AsyncWriteExt;
@@ -1066,12 +1133,10 @@ async fn handle_stcp_visitor(
     // 4. relay visitor ↔ owner
     let ys = framed.into_inner();
     tokio::spawn(async move {
-        match relay(visitor_stream, ys).await {
+        // visitor = 外部访问方 → visitor→owner 计为入站
+        match relay_with_stats(visitor_stream, ys, dashboard, &proxy_name, true).await {
             Ok((ab, ba)) => {
                 info!(bytes_in = ab, bytes_out = ba, "stcp relay closed");
-                if let Some(d) = &dashboard {
-                    d.add_relay_bytes(&proxy_name, ab, ba).await;
-                }
             }
             Err(e) => warn!("stcp relay error: {e}"),
         }
@@ -1098,15 +1163,12 @@ async fn setup_udp_proxy(
     open_tx: OpenSender,
     udp_registry: Option<UdpProxyRegistry>,
     req: &NewProxyRequest,
+    dashboard: Option<DashboardState>,
 ) -> LinkerResult<u16> {
-    let port_needed: u16 =
-        req.config.get("remote_port").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let port_needed: u16 = req.config.get("remote_port").and_then(|s| s.parse().ok()).unwrap_or(0);
 
-    let bind_addr = if port_needed == 0 {
-        "0.0.0.0:0".to_string()
-    } else {
-        format!("0.0.0.0:{port_needed}")
-    };
+    let bind_addr =
+        if port_needed == 0 { "0.0.0.0:0".to_string() } else { format!("0.0.0.0:{port_needed}") };
 
     let socket = UdpSocket::bind(&bind_addr).await?;
     let actual_port = socket.local_addr()?.port();
@@ -1127,7 +1189,15 @@ async fn setup_udp_proxy(
     let proxy_name_for_registry = proxy_name.clone();
     let socket_clone = socket.clone();
     let handle = tokio::spawn(async move {
-        run_udp_proxy_listener(session_id, open_tx, proxy_name, socket_clone, actual_port).await;
+        run_udp_proxy_listener(
+            session_id,
+            open_tx,
+            proxy_name,
+            socket_clone,
+            actual_port,
+            dashboard,
+        )
+        .await;
     });
 
     register_proxy_task(session_id, proxy_name_for_registry, handle);
@@ -1135,11 +1205,7 @@ async fn setup_udp_proxy(
     Ok(actual_port)
 }
 
-type UdpSession = (
-    mpsc::UnboundedSender<Vec<u8>>,
-    tokio::task::JoinHandle<()>,
-    std::time::Instant,
-);
+type UdpSession = (mpsc::UnboundedSender<Vec<u8>>, tokio::task::JoinHandle<()>, std::time::Instant);
 
 async fn run_udp_proxy_listener(
     session_id: u32,
@@ -1147,6 +1213,7 @@ async fn run_udp_proxy_listener(
     proxy_name: String,
     socket: Arc<UdpSocket>,
     actual_port: u16,
+    dashboard: Option<DashboardState>,
 ) {
     info!(port = actual_port, "UDP listener started for {}", proxy_name);
 
@@ -1192,6 +1259,7 @@ async fn run_udp_proxy_listener(
                         open_tx.clone(),
                         src,
                         socket.clone(),
+                        dashboard.clone(),
                     )
                     .await
                     {
@@ -1226,6 +1294,7 @@ async fn create_udp_session(
     open_tx: OpenSender,
     src_addr: std::net::SocketAddr,
     socket: Arc<UdpSocket>,
+    dashboard: Option<DashboardState>,
 ) -> LinkerResult<(mpsc::UnboundedSender<Vec<u8>>, tokio::task::JoinHandle<()>)> {
     // 开 yamux stream
     let (req_tx, req_rx) = tokio::sync::oneshot::channel();
@@ -1244,7 +1313,7 @@ async fn create_udp_session(
         session_id,
         payload: Some(Payload::UdpReq(linkerd_protocol::UdpProxyRequest {
             connection_id: conn_id,
-            target_proxy_name: proxy_name,
+            target_proxy_name: proxy_name.clone(),
             source_addr: src_addr.to_string(),
         })),
     };
@@ -1254,8 +1323,9 @@ async fn create_udp_session(
     // 建立 channel + spawn 双向 relay task
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let src_str = src_addr.to_string();
+    let stats_proxy_name = proxy_name.clone();
     let handle = tokio::spawn(async move {
-        run_udp_session_relay(ys, inbound_rx, socket, src_addr).await;
+        run_udp_session_relay(ys, inbound_rx, socket, src_addr, dashboard, stats_proxy_name).await;
     });
 
     info!(src = %src_str, "UDP session created");
@@ -1272,11 +1342,29 @@ async fn run_udp_session_relay(
     mut inbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     socket: Arc<UdpSocket>,
     src_addr: std::net::SocketAddr,
+    dashboard: Option<DashboardState>,
+    proxy_name: String,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 未上报的字节：入站 = 外部 → 隧道，出站 = 隧道 → 外部
+    let mut pending_in: u64 = 0;
+    let mut pending_out: u64 = 0;
+
     loop {
         tokio::select! {
+            // 每秒把增量流量刷进 Dashboard，长连接也能实时看到
+            _ = ticker.tick() => {
+                if let Some(d) = &dashboard {
+                    if pending_in > 0 || pending_out > 0 {
+                        d.add_relay_bytes(&proxy_name, pending_in, pending_out).await;
+                        pending_in = 0;
+                        pending_out = 0;
+                    }
+                }
+            }
             // 方向 A: 外部 UDP datagram → yamux
             maybe_packet = inbound_rx.recv() => {
                 match maybe_packet {
@@ -1289,6 +1377,7 @@ async fn run_udp_session_relay(
                             warn!("UDP session: yamux write failed, closing");
                             break;
                         }
+                        pending_in += packet.len() as u64;
                     }
                     None => break, // channel closed
                 }
@@ -1308,6 +1397,8 @@ async fn run_udp_session_relay(
                     Ok(payload) => {
                         if socket.send_to(&payload, src_addr).await.is_err() {
                             warn!("UDP session: send_to failed");
+                        } else {
+                            pending_out += payload.len() as u64;
                         }
                     }
                     Err(e) => {
@@ -1320,6 +1411,13 @@ async fn run_udp_session_relay(
                     }
                 }
             }
+        }
+    }
+
+    // 收尾：补齐最后一次 tick 之后的字节
+    if let Some(d) = &dashboard {
+        if pending_in > 0 || pending_out > 0 {
+            d.add_relay_bytes(&proxy_name, pending_in, pending_out).await;
         }
     }
 
@@ -1336,6 +1434,7 @@ async fn run_udp_session_relay(
 
 async fn handle_client_inbound_stream(
     stream: linkerd_yamux::YamuxStream,
+    dashboard: Option<DashboardState>,
 ) -> LinkerResult<()> {
     let mut framed = linkerd_protocol::framed::FramedStream::new(stream);
     let msg: Message = framed.recv().await?;
@@ -1344,7 +1443,7 @@ async fn handle_client_inbound_stream(
         Some(Payload::SocksReq(req)) => {
             // 注意：要把 framed 里的 stream 取出来传给 handle_socks_request
             // handle_socks_request 会自己重新 framed 写 SocksResponse
-            linkerd_proxy_socks::handle_socks_request(framed.into_inner(), req).await
+            linkerd_proxy_socks::handle_socks_request(framed.into_inner(), req, dashboard).await
         }
         _ => {
             warn!(kind = ?msg.payload, "inbound stream with unknown payload, closing");

@@ -95,18 +95,16 @@ async fn test_e2e_socks_proxy() {
                 connection_id: 1,
                 target_addr: target_host.into(),
                 target_port: target_port as u32,
+                proxy_name: "test-socks".into(),
             })),
         })
         .await
         .unwrap();
 
-    let resp_msg: Message = tokio::time::timeout(
-        Duration::from_secs(5),
-        framed.recv::<Message>(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let resp_msg: Message = tokio::time::timeout(Duration::from_secs(5), framed.recv::<Message>())
+        .await
+        .unwrap()
+        .unwrap();
 
     let socks_resp = match resp_msg.payload {
         Some(Payload::SocksResp(r)) => r,
@@ -123,20 +121,14 @@ async fn test_e2e_socks_proxy() {
     socks_stream.flush().await.unwrap();
 
     let mut buf = vec![0u8; msg.len()];
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        socks_stream.read_exact(&mut buf),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("read exact timeout: {e}"))
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), socks_stream.read_exact(&mut buf))
+        .await
+        .unwrap_or_else(|e| panic!("read exact timeout: {e}"))
+        .unwrap();
 
     assert_eq!(buf, msg, "SOCKS E2E FAIL! expected {:?}, got {:?}", msg, buf);
 
-    println!(
-        "[SOCKS E2E] ✅ round-trip 1 OK: {}",
-        String::from_utf8_lossy(msg)
-    );
+    println!("[SOCKS E2E] ✅ round-trip 1 OK: {}", String::from_utf8_lossy(msg));
 
     // ---- Round 2 ----
     let msg2 = b"ANOTHER-ROUND-OK";
@@ -144,13 +136,10 @@ async fn test_e2e_socks_proxy() {
     socks_stream.flush().await.unwrap();
 
     let mut buf2 = vec![0u8; msg2.len()];
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        socks_stream.read_exact(&mut buf2),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("read2 timeout: {e}"))
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), socks_stream.read_exact(&mut buf2))
+        .await
+        .unwrap_or_else(|e| panic!("read2 timeout: {e}"))
+        .unwrap();
 
     assert_eq!(buf2, msg2, "SOCKS E2E round 2 FAIL!");
 
