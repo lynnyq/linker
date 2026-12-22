@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, RwLock, mpsc};
@@ -53,6 +54,7 @@ fn register_proxy_task(session_id: u32, proxy_name: String, handle: tokio::task:
 }
 
 fn unregister_session_proxy_tasks(session_id: u32) -> Vec<(String, tokio::task::JoinHandle<()>)> {
+    clear_session_port_owners(session_id);
     let mut reg = PROXY_TASK_REGISTRY.lock().expect("registry poisoned");
     reg.remove(&session_id).map(|m| m.into_iter().collect()).unwrap_or_default()
 }
@@ -63,6 +65,42 @@ fn unregister_single_proxy_task(
 ) -> Option<tokio::task::JoinHandle<()>> {
     let mut reg = PROXY_TASK_REGISTRY.lock().expect("registry poisoned");
     reg.get_mut(&session_id).and_then(|m| m.remove(proxy_name))
+}
+
+/// 端口占用表：port → (session_id, proxy_name)
+///
+/// 用于 client 重连时接管旧会话遗留但尚未回收的监听端口。
+static PROXY_PORT_OWNER: std::sync::LazyLock<std::sync::Mutex<HashMap<u16, (u32, String)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn set_port_owner(port: u16, session_id: u32, proxy_name: &str) {
+    let mut owners = PROXY_PORT_OWNER.lock().expect("port owner poisoned");
+    owners.insert(port, (session_id, proxy_name.to_string()));
+}
+
+fn clear_session_port_owners(session_id: u32) {
+    let mut owners = PROXY_PORT_OWNER.lock().expect("port owner poisoned");
+    owners.retain(|_, (sid, _)| *sid != session_id);
+}
+
+/// 端口被其它会话占用时，终止那个会话的 listener；返回是否执行了接管
+fn take_over_port(port: u16, session_id: u32) -> bool {
+    let owner = PROXY_PORT_OWNER.lock().expect("port owner poisoned").get(&port).cloned();
+    let Some((owner_session, owner_name)) = owner else { return false };
+    if owner_session == session_id {
+        return false;
+    }
+    let Some(handle) = unregister_single_proxy_task(owner_session, &owner_name) else {
+        return false;
+    };
+    handle.abort();
+    warn!(
+        port,
+        old_session = owner_session,
+        proxy = %owner_name,
+        "port held by stale session, aborted its listener and retrying bind"
+    );
+    true
 }
 
 /// HTTP ingress 默认监听端口 (所有 HTTP proxy 共享)
@@ -870,12 +908,28 @@ async fn setup_proxy(
     } else {
         match TcpListener::bind(("0.0.0.0", port_needed)).await {
             Ok(l) => l,
+            // client 重连时旧会话可能还没回收，接管该端口后重试一次
+            Err(_) if take_over_port(port_needed, session_id) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match TcpListener::bind(("0.0.0.0", port_needed)).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return Err(LinkerError::Proxy(format!(
+                            "port {} bind failed: {e}",
+                            port_needed
+                        )));
+                    }
+                }
+            }
             Err(e) => {
                 return Err(LinkerError::Proxy(format!("port {} bind failed: {e}", port_needed)));
             }
         }
     };
     let actual_port = listener.local_addr()?.port();
+    if port_needed != 0 {
+        set_port_owner(actual_port, session_id, &req.proxy_name);
+    }
 
     let proxy_name = req.proxy_name.clone();
     let proxy_name_for_registry = proxy_name.clone();

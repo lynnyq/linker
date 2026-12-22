@@ -33,6 +33,10 @@ const SYN_INTERVAL: Duration = Duration::from_millis(500);
 const ACK_DELAY: Duration = Duration::from_millis(10);
 /// 发完 FIN 后的逗留时间
 const FIN_LINGER: Duration = Duration::from_millis(300);
+/// FIN 重传间隔（丢包链路上单次 FIN 可能丢失，对端会等空闲超时才回收）
+const FIN_RETRANSMIT: Duration = Duration::from_millis(150);
+/// FIN 最多发送次数（含首包）
+const FIN_MAX_SENDS: u32 = 6;
 /// 指标上报间隔
 const METRICS_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -171,6 +175,8 @@ pub(crate) fn spawn_session(args: SessionArgs) -> (UdpStream, JoinHandle<crate::
         last_ack_sent: now,
         last_advertised_window: window,
         fin_sent_at: None,
+        last_fin_at: now,
+        fin_sends: 0,
         peer_fin: false,
         closed: false,
         tx_bytes: 0,
@@ -285,6 +291,10 @@ struct Session {
     last_ack_sent: Instant,
     last_advertised_window: u32,
     fin_sent_at: Option<Instant>,
+    /// 最近一次发送 FIN 的时刻（用于重传）
+    last_fin_at: Instant,
+    /// 已发送 FIN 的次数
+    fin_sends: u32,
     peer_fin: bool,
     closed: bool,
 
@@ -357,8 +367,13 @@ impl Session {
         if self.ack_pending {
             d = d.min(self.last_ack_sent + ACK_DELAY);
         }
-        if let Some(t) = self.fin_sent_at {
-            d = d.min(t + FIN_LINGER);
+        if let Some(_t) = self.fin_sent_at {
+            let d2 = if self.fin_sends < FIN_MAX_SENDS {
+                self.last_fin_at + FIN_RETRANSMIT
+            } else {
+                self.last_fin_at + FIN_LINGER
+            };
+            d = d.min(d2);
         }
         d = d.min(self.last_ping + Duration::from_millis(self.keepalive_ms));
         d = d.min(self.last_metrics + METRICS_INTERVAL);
@@ -439,17 +454,33 @@ impl Session {
             return Ok(());
         }
         if self.write_done && self.send_queue.is_empty() && !self.send.has_inflight() {
-            if self.fin_sent_at.is_none() {
-                self.fin_sent_at = Some(now);
-                let header = self.header(PacketType::Fin);
-                self.send_packet(header, &[]).await;
+            match self.fin_sent_at {
+                None => {
+                    self.fin_sent_at = Some(now);
+                    self.last_fin_at = now;
+                    self.fin_sends = 1;
+                    let header = self.header(PacketType::Fin);
+                    self.send_packet(header, &[]).await;
+                }
+                Some(_)
+                    if self.fin_sends < FIN_MAX_SENDS
+                        && now >= self.last_fin_at + FIN_RETRANSMIT =>
+                {
+                    self.fin_sends += 1;
+                    self.last_fin_at = now;
+                    let header = self.header(PacketType::Fin);
+                    self.send_packet(header, &[]).await;
+                }
+                Some(_) => {}
             }
         }
-        if let Some(t) = self.fin_sent_at {
-            if now >= t + FIN_LINGER {
-                self.closed = true;
-                return Ok(());
-            }
+        // 所有 FIN 发完后再 linger 一段时间，避免刚发出的 FIN 还没到对端就拆会话
+        if self.fin_sent_at.is_some()
+            && self.fin_sends >= FIN_MAX_SENDS
+            && now >= self.last_fin_at + FIN_LINGER
+        {
+            self.closed = true;
+            return Ok(());
         }
 
         // 7) 空闲回收
@@ -653,6 +684,13 @@ impl Session {
 
     fn deliver(&mut self, chunks: Vec<Bytes>) {
         for chunk in chunks {
+            // 顺序保证：一旦有块进入待发队列，新块必须排在其后。
+            // 否则 deliver_tx 腾出空位后新块会插队，造成字节流乱序
+            // （上层 yamux 会报 decode error / unknown version）。
+            if !self.deliver_pending.is_empty() {
+                self.deliver_pending.push_back(chunk);
+                continue;
+            }
             match self.deliver_tx.try_send(chunk) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(chunk)) => {

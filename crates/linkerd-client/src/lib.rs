@@ -45,6 +45,11 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 #[allow(dead_code)]
 const UDP_RELAY_BUFFER_SIZE: usize = 65536;
 
+/// proxy 注册失败时的重试次数（服务端旧会话端口回收存在窗口期）
+const PROXY_REGISTER_ATTEMPTS: u32 = 4;
+/// proxy 注册重试间隔
+const PROXY_REGISTER_RETRY_MS: u64 = 800;
+
 /// proxy 注册表：proxy_name → local_addr（从 config.proxies 建出来的）
 #[derive(Clone, Debug)]
 struct ProxyRegistry {
@@ -347,16 +352,33 @@ impl ClientSession {
                 config: config_map,
             };
             let msg = Message { session_id, payload: Some(Payload::NewProxyReq(reg_req)) };
-            control.send(&msg).await?;
 
-            let resp_msg: Message = control.recv().await?;
-            let resp = match resp_msg.payload {
-                Some(Payload::NewProxyResp(r)) => r,
-                _ => {
-                    warn!("unexpected response payload, skipping proxy {}", proxy.name);
-                    continue;
+            // 注册可能因服务端端口尚未释放（旧会话回收中）而失败，短时间内重试；
+            // 否则本次会话会永久缺失该 proxy，表现为"隧道端口不再监听"。
+            let mut resp = None;
+            for attempt in 1..=PROXY_REGISTER_ATTEMPTS {
+                control.send(&msg).await?;
+                let resp_msg: Message = control.recv().await?;
+                match resp_msg.payload {
+                    Some(Payload::NewProxyResp(r)) if r.success => {
+                        resp = Some(r);
+                        break;
+                    }
+                    Some(Payload::NewProxyResp(r)) => {
+                        warn!(proxy = %proxy.name, attempt, error = %r.error, "proxy register failed");
+                        resp = Some(r);
+                    }
+                    _ => {
+                        warn!("unexpected response payload, skipping proxy {}", proxy.name);
+                        resp = None;
+                        break;
+                    }
                 }
-            };
+                if attempt < PROXY_REGISTER_ATTEMPTS {
+                    sleep(Duration::from_millis(PROXY_REGISTER_RETRY_MS)).await;
+                }
+            }
+            let Some(resp) = resp else { continue };
             if resp.success {
                 info!(
                     proxy = %proxy.name,
@@ -364,7 +386,7 @@ impl ClientSession {
                     "proxy registered"
                 );
             } else {
-                warn!(proxy = %proxy.name, error = %resp.error, "proxy register failed");
+                warn!(proxy = %proxy.name, error = %resp.error, "proxy register gave up");
                 continue;
             }
 

@@ -133,6 +133,45 @@ async fn test_idle_timeout_closes_session() {
 }
 
 // ---------------------------------------------------------------------------
+// 关闭流程：丢包链路上 FIN 必须重传，否则对端要等空闲超时才回收
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_fin_closes_peer_promptly_under_loss() {
+    let mut listener = bind_listener(test_cfg());
+    let server_addr = listener.local_addr();
+    let relay = spawn_relay(server_addr, SimConfig::lossy()).await;
+
+    let start = Instant::now();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = vec![0u8; 1024];
+        let mut total = 0usize;
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return (start.elapsed(), total),
+                Ok(n) => total += n,
+                Err(_) => return (start.elapsed(), total),
+            }
+        }
+    });
+
+    let mut client = connect(relay.addr, test_cfg()).await.expect("connect");
+    client.write_all(&pattern(4096)).await.expect("write");
+    client.shutdown().await.expect("shutdown");
+    drop(client);
+
+    // 空闲超时是 15s；FIN 重传生效时应远早于此完成回收
+    let (elapsed, total) = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("对端未在 FIN 重传窗口内回收会话")
+        .expect("server join");
+    println!("[12% loss] peer closed after {elapsed:?}, bytes={total}");
+    assert_eq!(total, 4096, "关闭前数据应完整交付");
+    assert!(elapsed < Duration::from_secs(5), "FIN 回收过慢: {elapsed:?}");
+}
+
+// ---------------------------------------------------------------------------
 // 吞吐 / 丢包对比（M1 / M2 / M3 验收数据）
 // ---------------------------------------------------------------------------
 
