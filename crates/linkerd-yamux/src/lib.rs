@@ -86,10 +86,13 @@ impl TokioAsyncRead for YamuxStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let mut tmp = vec![0u8; buf.remaining()];
-        match Pin::new(&mut self.inner).poll_read(cx, &mut tmp) {
+        // 直接把 ReadBuf 的剩余空间交给 yamux 填充。
+        // 旧实现每次 read 都 vec![0u8; remaining] 再 memcpy 一遍，
+        // 大吞吐下等于每 64KB 多一次 malloc + 一次零初始化 + 一次 memcpy。
+        let unfilled = buf.initialize_unfilled();
+        match Pin::new(&mut self.inner).poll_read(cx, unfilled) {
             Poll::Ready(Ok(n)) => {
-                buf.put_slice(&tmp[..n]);
+                buf.advance(n);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),

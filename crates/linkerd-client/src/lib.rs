@@ -113,7 +113,8 @@ impl ClientSession {
             .await
             .map_err(|_| LinkerError::Connection("connect timeout".into()))??;
 
-        // 禁用 Nagle 算法：relay 双向流场景下，Nagle 的小包延迟会严重影响吞吐
+        // 禁用 Nagle：relay 双向流场景下，Nagle 的小包延迟会严重影响吞吐
+        // TCP 缓冲区大小交给内核自动调优（sysctl tcp_rmem/tcp_wmem）
         let _ = tcp.set_nodelay(true);
 
         // TLS wrap（如果启用）

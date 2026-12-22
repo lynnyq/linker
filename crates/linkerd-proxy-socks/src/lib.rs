@@ -122,6 +122,8 @@ pub async fn start_socks_proxy(
                 continue;
             }
         };
+        // SOCKS listener accept: 本地应用 ↔ yamux
+        // TCP 缓冲区交给内核自动调优（tcp_rmem/tcp_wmem），不要硬钉 SO_SNDBUF/SO_RCVBUF
         let _ = client_stream.set_nodelay(true);
 
         let permit = match conn_limit.clone().try_acquire_owned() {
@@ -502,7 +504,10 @@ pub async fn handle_socks_request(
     )
     .await
     {
-        Ok(Ok(s)) => s,
+        Ok(Ok(s)) => {
+            let _ = s.set_nodelay(true);
+            s
+        }
         Ok(Err(e)) => {
             warn!(target = %target, error = %e, "SOCKS: connect target failed");
             let mut framed = FramedStream::new(yamux_stream);

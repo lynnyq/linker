@@ -187,6 +187,7 @@ impl Server {
                     };
                     info!("new connection from {peer}");
                     // 禁用 Nagle：relay 双向流场景下减少小包延迟
+                    // TCP 缓冲区交给内核自动调优（sysctl tcp_rmem/tcp_wmem）
                     let _ = stream.set_nodelay(true);
 
                     let token = token.clone();
