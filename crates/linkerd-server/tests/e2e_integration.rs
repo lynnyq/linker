@@ -267,9 +267,8 @@ async fn test_e2e_tcp_proxy_over_udp_transport() {
     });
 
     // ---- 2. Client: UDP connect + 握手 + 注册 proxy ----
-    let udp_stream = linkerd_transport_udp::connect(server_addr, udp_cfg)
-        .await
-        .expect("udp connect");
+    let udp_stream =
+        linkerd_transport_udp::connect(server_addr, udp_cfg).await.expect("udp connect");
     let mut yamux_client = YamuxClientConnection::new(udp_stream);
 
     let ctrl_stream = yamux_client.open_stream().await.unwrap();

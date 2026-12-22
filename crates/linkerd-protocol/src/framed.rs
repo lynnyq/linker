@@ -9,7 +9,7 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{encode, PROTOCOL_MAGIC, MAX_MESSAGE_SIZE};
+use crate::{MAX_MESSAGE_SIZE, PROTOCOL_MAGIC, encode};
 use linkerd_core::LinkerResult;
 
 pub struct FramedStream<S> {

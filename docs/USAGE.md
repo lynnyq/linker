@@ -140,8 +140,11 @@ remote_port = 6022
 bind_addr = "0.0.0.0"
 # 控制端口 — client 连这个端口建立 yamux 会话
 bind_port = 7000
-# UDP 专用端口（可选）
+# UDP 专用端口（可选；transport = "udp" 时默认复用 bind_port 的 UDP 端口）
 # bind_udp_port = 7001
+# 隧道传输方式: "tcp"（默认，行为与旧版本一致）| "udp"（高丢包链路）
+# 选 "udp" 后 TCP 端口仍然监听，作为 client 的回退通道
+# transport = "udp"
 # 鉴权 token — 所有 client 必须提供相同 token
 token = "your-secret-token"
 
@@ -152,6 +155,23 @@ token = "your-secret-token"
 # key_file  = "/etc/linkerd/key.pem"    # Server 私钥
 # ca_file   = "/etc/linkerd/ca.pem"     # 可选：mTLS 时验证 client 证书
 # mtls_enable = false                    # 开启双向证书验证
+
+# ---- UDP 传输层（仅 transport = "udp" 时生效，默认值即最佳实践）----
+# [transport.udp]
+# mtu = 1200                  # 单包 MTU，公网保持 1200 防分片
+# window = 4194304            # 接收窗口 4 MiB
+# keepalive_ms = 15000        # 保活 / NAT 映射维持
+# handshake_timeout_ms = 5000
+#
+# [transport.udp.fec]         # 分组冗余，丢包链路建议开
+# enabled = true
+# data_shards = 8
+# parity_shards = 2
+#
+# [transport.udp.pacing]      # 发送节奏控制，默认关闭
+# enabled = false
+# max_rate_mbps = 100
+# gain = 1.25
 
 [dashboard]
 # Web Dashboard — 默认开启
@@ -175,7 +195,8 @@ port = 7003
 |---|---|---|---|
 | `bind_addr` | string | `"0.0.0.0"` | 主端口监听地址 |
 | `bind_port` | u16 | `7000` | yamux 控制端口 |
-| `bind_udp_port` | u16 | 无 | UDP 专用入口（可选） |
+| `bind_udp_port` | u16 | 无 | UDP 专用入口（可选；不填则复用 `bind_port` 的 UDP 端口） |
+| `transport` | string | `"tcp"` | 隧道传输方式：`"tcp"` / `"udp"`，详见第 12 章 |
 | `token` | string | 无 | 鉴权 token，留空则不校验 |
 | `tls_only` | bool | `false` | 为 true 时拒绝普通 TCP 连接 |
 | `cert_file` | string | 无 | TLS/mTLS 必须提供 |
@@ -206,6 +227,7 @@ port = 7003
 | 服务 | 默认端口 | 协议 | 说明 |
 |---|---|---|---|
 | 主端口 | 7000 | TCP | client 建 yamux 会话 |
+| 主端口（UDP 传输） | 7000 | UDP | `transport = "udp"` 时同端口号走 UDP，可用 `bind_udp_port` 另指 |
 | HTTP Ingress | 8080 | TCP | HTTP 代理共享入口（硬编码，所有 HTTP proxy 共用） |
 | Dashboard | 7002 | HTTP | `/` 首页、`/api/*` 接口 |
 | Metrics | 7003 | HTTP | `/metrics` Prometheus 格式 |
@@ -222,6 +244,19 @@ sudo ufw allow 9003/tcp   # Metrics（可选）
 # iptables
 sudo iptables -A INPUT -p tcp --dport 7000 -j ACCEPT
 sudo iptables -A INPUT -p tcp --dport 8080 -j ACCEPT
+```
+
+用了 `transport = "udp"` 时，主端口的 **UDP** 也要放行（TCP 保留，作为回退通道）：
+
+```bash
+# ufw
+sudo ufw allow 7000/udp
+
+# iptables
+sudo iptables -A INPUT -p udp --dport 7000 -j ACCEPT
+
+# 云厂商（阿里云/腾讯云/AWS）：安全组里同时加 TCP:7000 和 UDP:7000 入站规则
+# 注意：部分云厂商默认对 UDP 限速或直接丢大流量，需单独确认
 ```
 
 ---
@@ -247,6 +282,12 @@ token = "your-secret-token"
 # insecure = true                 # 开发时跳过证书验证（生产别用）
 # cert_file = "client-cert.pem"   # mTLS 时需要
 # key_file  = "client-key.pem"
+
+# 隧道传输方式：默认 "tcp"；必须与 server 的 transport 一致才会走 UDP
+# 握手失败时按 fallback_to_tcp 自动退回 TCP（见第 12 章）
+# transport = "udp"
+# UDP 端口：默认等于 server_port；server 配了 bind_udp_port 不同号时必须对齐
+# udp_port = 7001
 
 # ---- 代理列表 ----
 # 每个 [[proxies]] 块定义一个代理
@@ -301,6 +342,8 @@ secret_key = "camera-secret-key"
 | `insecure` | bool | `false` | 跳过证书验证（仅开发） |
 | `cert_file` | string | 无 | mTLS 客户端证书 |
 | `key_file` | string | 无 | mTLS 客户端私钥 |
+| `transport` | string | `"tcp"` | 隧道传输方式 `"tcp"` / `"udp"`，需与 server 一致 |
+| `udp_port` | u16 | 同 `server_port` | UDP 传输时连服务端的 UDP 端口；server 配了 `bind_udp_port` 且与主端口不同号时必须填一致 |
 
 ### ProxyItem 通用字段
 
@@ -313,6 +356,7 @@ secret_key = "camera-secret-key"
 | `remote_port` | u16 | 可选 | server 上监听的端口（TCP/UDP） |
 | `custom_domains` | []string | HTTP 必填 | Host 域名列表 |
 | `secret_key` | string | STCP/XTCP 必填 | 匹配 visitor 的密钥 |
+| `transport` | string | 可选 | 该代理单独指定 `"udp"`（client 会额外建一条 UDP 会话，见第 12 章） |
 
 ### 断线重连机制
 
@@ -1091,6 +1135,22 @@ fallback_to_tcp = true      # UDP 握手失败自动回退 TCP（默认 true）
 enabled = true
 ```
 
+### 切换步骤
+
+1. **server 端**：`server.toml` 里 `[common] transport = "udp"` → 重启 server
+2. **放行 UDP**：云安全组 + 本机防火墙都要开 `7000/udp`（TCP 7000 保留，别删）
+3. **client 端**：`client.toml` 里 `[common] transport = "udp"` → 重启 client
+4. **端口对号**：server 若写了 `bind_udp_port`（例如 7001），client 必须配 `udp_port = 7001`；
+   不填 `udp_port` 时 client 默认连 `server_port`，两端不同号会一直 `udp handshake timeout`
+5. **确认生效**：`curl -s http://<server>:7003/metrics | grep transport_udp`，
+   看到 `tx_bytes_total` 持续增长即说明隧道走了 UDP
+6. **确认没回退**：`linkerd_transport_fallback_total` 应保持 0；日志里不应出现
+   `UDP handshake failed, falling back to TCP`
+
+> 只改一端不会生效：client 发 UDP、server 只监听 TCP 时会超时后回退，表现为"改完没变化"。
+> 排查端口是否真通，最简单的是看 client 启动日志里的 `connecting via udp peer=<ip>:<port>`，
+> 确认这个端口与服务端 `ss -ulnp | grep linkerd` 的输出一致。
+
 ### 字段说明（`[transport.udp]`）
 
 | 字段 | 默认 | 说明 |
@@ -1107,7 +1167,7 @@ enabled = true
 | `pacing.max_rate_mbps` | 100 | 发送速率硬上限 |
 | `pacing.gain` | 1.25 | 速率增益（相对交付速率估计） |
 
-启动时校验失败会直接报错（`linker-server --dry-run` / `linker-client --dry-run` 可提前验证）。
+启动时校验失败会直接报错，`linkerd-server --dry-run -c server.toml` / `linkerd-client --dry-run -c client.toml` 可提前验证配置。
 
 ### 单个 proxy 单独走 UDP（双会话）
 
@@ -1137,6 +1197,8 @@ transport = "udp"          # 该代理单独走 UDP 会话
 | `linkerd_transport_udp_delivery_mbps` | 交付速率估计 |
 | `linkerd_transport_fec_recovered_total` | FEC 免重传恢复的段数 |
 | `linkerd_transport_fallback_total` | UDP 失败回退 TCP 的次数 |
+| `linkerd_transport_udp_inflight_bytes` | 在途（已发未确认）字节数，用于判断是否被窗口卡住 |
+| `linkerd_transport_udp_sessions_total` | UDP 会话建立次数（`role="client"/"server"`） |
 
 ### 本地实测（loopback + 丢包模拟器，release 构建）
 
@@ -1152,6 +1214,52 @@ transport = "udp"          # 该代理单独走 UDP 会话
 ```bash
 cargo test -p linkerd-transport-udp --release --test transport -- --nocapture --test-threads=1
 ```
+
+### 真实链路验证方法
+
+本地模拟数据只能证明实现正确，真实链路必须自己测一遍。按下面顺序做：
+
+```bash
+# 1) 先确认这条路径的 UDP 没被限速/封锁（在 client 机器上执行）
+iperf3 -c <server-ip> -u -b 20M -R -t 30
+#   Lost/Total Datagrams 就是端到端真实丢包率，与 MTR 中间跳的百分比无关
+
+# 2) 切换 transport 后看隧道自身的统计
+curl -s http://<server-ip>:7003/metrics | grep -E "transport_udp|fec|fallback"
+#   loss_ratio     ≈ 链路真实丢包（应接近 iperf3 的结果）
+#   delivery_mbps  = 当前实际吞吐
+#   retransmits    = 重传量，FEC 生效后应明显下降
+#   fallback_total = 0 才说明真的在跑 UDP
+
+# 3) 端到端业务验证（通过任意一个代理下载大文件）
+curl -o /dev/null http://<server-ip>:8080/64mb.bin -H "Host: your.domain"
+```
+
+判读标准：
+
+| 观察 | 结论 |
+|---|---|
+| `delivery_mbps` 稳定在 2~10 | 正常，相对 TCP 的 0.5 Mbps 已是数倍提升 |
+| `delivery_mbps` 长期 < 1 | 检查 FEC 是否开启、`mtu` 是否过大、是否被丢到拥塞队列 |
+| `fallback_total` 持续增长 | UDP 被阻断/限速，退回 `tcp` 或换线路 |
+| `loss_ratio` 远高于 `iperf3` 结果 | 本机或中间设备有 UDP 限速，考虑 `pacing.max_rate_mbps` 降速 |
+
+> **别用 MTR 的中间跳丢包率判断链路质量**。骨干路由器对 ICMP TTL-expired 有速率限制，
+> 70%~97% 的中间跳丢包通常只是诊断噪音；只有「端到端 iperf3 丢包」和
+> 「隧道自身 `loss_ratio`」两个数字可以作决策依据。
+> 若目的机不回 ICMP，在 server 放行 `echo-request` 并放宽
+> `net.ipv4.icmp_ratelimit`（1000 → 100）即可让 MTR 显示到最后一跳。
+
+### 常见问题
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 改完 `transport = "udp"` 没变化，日志有 `falling back to TCP` | 只改了一端 / UDP 端口没放行 | 两端都改；安全组与防火墙放行 `7000/udp` |
+| UDP 模式连上但很快断开 | 中间设备对 UDP 会话有超时 | 调小 `keepalive_ms`（如 10000）保活 |
+| 吞吐比 TCP 还低 | 丢包率极高（>30%）或 MTU 过大 | 开 `fec.enabled = true`；`mtu` 降到 1000 再试 |
+| 开了 pacing 反而更慢 | `max_rate_mbps` 设太低 / 速率估计保守 | 提高上限或先关掉 pacing |
+| 云厂商实例完全收不到 UDP | 安全组未放行或被 DDoS 防护限速 | 安全组加 UDP 规则；确认服务商 UDP 策略 |
+| 与 `type = "udp"` 代理混淆 | 两者无关 | `type = "udp"` 是代理业务类型；`transport = "udp"` 是隧道承载方式，互不影响 |
 
 ### 安全与回退
 
@@ -1336,7 +1444,10 @@ OPTIONS:
 | Dashboard 访问不了 | 绑定了 127.0.0.1 | 改 server.toml `addr = "0.0.0.0"` |
 | TLS 握手失败 | 证书过期 / CN 不匹配 | `openssl x509 -in server.pem -text` |
 | mTLS 握手失败 | client 证书不被 CA 签发 | 检查 ca_file |
-| UDP 丢包严重 | NAT 类型或防火墙 | 换 TCP / 用 STCP relay |
+| UDP 代理丢包严重 | NAT 类型或防火墙 | 换 TCP / 用 STCP relay |
+| `transport = "udp"` 不生效 | 只改了一端 / 未放行 UDP | `curl :7003/metrics \| grep transport_udp`，看 `fallback_total` |
+| UDP 隧道频繁回退 TCP | UDP 被阻断或限速 | 放行 `7000/udp`；日志搜 `falling back to TCP` |
+| UDP 模式下吞吐低于 TCP | 丢包过高 / MTU 过大 | 开 `fec.enabled`、`mtu = 1000`，见第 12 章 |
 | SOCKS5 端口连接不上 | Client 未启动 / 1080 被占 | `lsof -i :1080` |
 | SOCKS5 curl 超时 | Server connect 目标超时（10s） | Server 日志搜 `SOCKS request` |
 | SOCKS5 curl 立即被拒 | secret_key 不匹配（开了 auth 但没传） | 检查 SOCKS5 客户端是否带认证 |

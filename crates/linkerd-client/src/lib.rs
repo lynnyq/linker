@@ -26,6 +26,7 @@ use linkerd_protocol::{
     HandshakeRequest, HandshakeResponse, Heartbeat, Message, NewProxyRequest, StcpProxyRequest,
     TcpProxyRequest, UdpProxyRequest, XtcpBindRequest,
 };
+use linkerd_proxy_socks::SharedOpenSender;
 use linkerd_proxy_tcp::relay;
 use linkerd_transport_udp::UdpTransportConfig;
 use linkerd_yamux::{YamuxClientConnection, YamuxStream};
@@ -67,14 +68,62 @@ impl ProxyRegistry {
 
 pub struct ClientSession {
     config: ClientConfig,
+    /// SOCKS listener 共享槽位：proxy_name → 当前活跃会话的 open_tx
+    ///
+    /// listener 在 `run()` 中只启动一次，重连只刷新槽位，不再重复 bind。
+    socks_openers: Arc<HashMap<String, SharedOpenSender>>,
 }
 
 impl ClientSession {
     pub fn new(config: ClientConfig) -> Self {
-        ClientSession { config }
+        let mut socks_openers = HashMap::new();
+        for proxy in &config.proxies {
+            if proxy.proxy_type == "socks" {
+                socks_openers.insert(proxy.name.clone(), linkerd_proxy_socks::shared_open_sender());
+            }
+        }
+        ClientSession { config, socks_openers: Arc::new(socks_openers) }
+    }
+
+    /// 复用父 session 的 SOCKS 槽位（按 transport 分流时子会话共享同一批 listener）
+    fn with_openers(
+        config: ClientConfig,
+        socks_openers: Arc<HashMap<String, SharedOpenSender>>,
+    ) -> Self {
+        ClientSession { config, socks_openers }
+    }
+
+    /// 启动 SOCKS listener（每个 socks proxy 一个，进程内只启动一次）
+    fn start_socks_listeners(&self) {
+        for proxy in &self.config.proxies {
+            if proxy.proxy_type != "socks" {
+                continue;
+            }
+            let Some(opener) = self.socks_openers.get(&proxy.name).cloned() else {
+                continue;
+            };
+            let bind_addr = format!("{}:{}", proxy.local_ip, proxy.local_port);
+            let socks_cfg = linkerd_proxy_socks::SocksConfig {
+                bind_addr: bind_addr.clone(),
+                username: proxy.secret_key.clone(), // 复用 secret_key 作为 SOCKS 密码
+                password: proxy.secret_key.clone(),
+            };
+            let proxy_name = proxy.name.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    linkerd_proxy_socks::start_socks_proxy(socks_cfg, opener, proxy_name).await
+                {
+                    warn!("SOCKS proxy listener exited: {e}");
+                }
+            });
+            info!(proxy = %proxy.name, bind = %bind_addr, "SOCKS5 proxy listener started");
+        }
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
+        // SOCKS listener 必须在重连循环之外启动，否则每次重连都会重复 bind
+        self.start_socks_listeners();
+
         // M4: 按 proxy 分流 —— 每个 transport 一条独立会话（TCP 与 UDP 可并存）
         let default_mode = self.config.common.transport;
         if self.config.proxies.iter().all(|p| p.transport.is_none()) {
@@ -86,7 +135,19 @@ impl ClientSession {
             groups.entry(proxy.transport.unwrap_or(default_mode)).or_default().push(proxy.clone());
         }
         if groups.len() <= 1 {
-            return self.run_with_backoff().await;
+            // 只有一个 transport：仍需以该 transport 建会话，不能被 [common] 覆盖
+            let (mode, proxies) = match groups.into_iter().next() {
+                Some(v) => v,
+                None => return self.run_with_backoff().await,
+            };
+            if mode == default_mode {
+                return self.run_with_backoff().await;
+            }
+            let mut cfg = self.config.clone();
+            cfg.common.transport = mode;
+            cfg.proxies = proxies;
+            let child = Self::with_openers(cfg, Arc::clone(&self.socks_openers));
+            return child.run_with_backoff().await;
         }
 
         let (done_tx, mut done_rx) = mpsc::channel::<LinkerResult<()>>(groups.len().max(1));
@@ -100,8 +161,9 @@ impl ClientSession {
                 "starting transport session"
             );
             let done_tx = done_tx.clone();
+            let socks_openers = Arc::clone(&self.socks_openers);
             tokio::spawn(async move {
-                let res = ClientSession::new(cfg).run_with_backoff().await;
+                let res = ClientSession::with_openers(cfg, socks_openers).run_with_backoff().await;
                 let _ = done_tx.send(res).await;
             });
         }
@@ -197,7 +259,11 @@ impl ClientSession {
     }
 
     async fn connect_udp(&self) -> LinkerResult<YamuxClientConnection> {
-        let addr = format!("{}:{}", self.config.common.server_addr, self.config.common.server_port);
+        let addr = format!(
+            "{}:{}",
+            self.config.common.server_addr,
+            self.config.common.effective_udp_port()
+        );
         let peer: std::net::SocketAddr = addr
             .parse()
             .map_err(|e| LinkerError::Config(format!("invalid server addr '{addr}': {e}")))?;
@@ -226,10 +292,36 @@ impl ClientSession {
         }
     }
 
+    /// 把本会话的 open_tx 写入该会话所属 socks proxy 的共享槽位
+    ///
+    /// 返回的 guard 在会话结束时（含握手失败、主循环退出、重连）自动清空槽位，
+    /// 避免 SOCKS listener 继续使用已断开的 yamux 连接。
+    fn publish_socks_opener(&self, yamux: &YamuxClientConnection) -> SocksOpenerGuard {
+        let open_tx = yamux.open_tx();
+        let mut slots = Vec::new();
+        for proxy in &self.config.proxies {
+            if proxy.proxy_type != "socks" {
+                continue;
+            }
+            let Some(slot) = self.socks_openers.get(&proxy.name) else {
+                continue;
+            };
+            match slot.lock() {
+                Ok(mut guard) => *guard = Some(open_tx.clone()),
+                Err(e) => warn!(proxy = %proxy.name, "socks opener slot poisoned: {e}"),
+            }
+            slots.push(Arc::clone(slot));
+        }
+        SocksOpenerGuard { slots }
+    }
+
     async fn connect_and_run(&self) -> LinkerResult<()> {
         let mut yamux = self.build_transport().await?;
 
         let (session_id, mut control) = do_handshake(&mut yamux, &self.config).await?;
+
+        // 把本会话的 open_tx 发布给常驻的 SOCKS listener；会话结束由 guard 清空
+        let _socks_opener_guard = self.publish_socks_opener(&yamux);
 
         let registry = ProxyRegistry::from_config(&self.config);
 
@@ -318,31 +410,26 @@ impl ClientSession {
                     }
                 });
             }
-
-            // ---- SOCKS proxy: 启动本地 SOCKS5 listener ----
-            if proxy.proxy_type == "socks" {
-                let bind_addr = format!("{}:{}", proxy.local_ip, proxy.local_port);
-                let socks_cfg = linkerd_proxy_socks::SocksConfig {
-                    bind_addr: bind_addr.clone(),
-                    username: proxy.secret_key.clone(), // 复用 secret_key 作为 SOCKS 密码
-                    password: proxy.secret_key.clone(),
-                };
-                let open_tx = yamux.open_tx();
-                let proxy_name = proxy.name.clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        linkerd_proxy_socks::start_socks_proxy(socks_cfg, open_tx, proxy_name).await
-                    {
-                        warn!("SOCKS proxy listener exited: {e}");
-                    }
-                });
-                info!(proxy = %proxy.name, bind = %bind_addr, "SOCKS5 proxy listener started");
-            }
         }
 
         info!(session_id, "all proxies registered; entering main loop");
 
         run_main_loop(yamux, control, session_id, Arc::new(registry)).await
+    }
+}
+
+/// 会话结束时清空 SOCKS 共享槽位（重连前不让 listener 持有已断开的 open_tx）
+struct SocksOpenerGuard {
+    slots: Vec<SharedOpenSender>,
+}
+
+impl Drop for SocksOpenerGuard {
+    fn drop(&mut self) {
+        for slot in &self.slots {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
     }
 }
 

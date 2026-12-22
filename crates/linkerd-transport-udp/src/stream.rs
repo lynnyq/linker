@@ -17,11 +17,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-use crate::fec::{self, FecCodec, FecReceiver};
-use crate::packet::{Header, PacketType};
-use crate::pacing::Pacer;
-use crate::reliable::{RecvOutcome, RecvState, SendState};
 use crate::UdpTransportConfig;
+use crate::fec::{self, FecCodec, FecReceiver};
+use crate::pacing::Pacer;
+use crate::packet::{Header, PacketType};
+use crate::reliable::{RecvOutcome, RecvState, SendState};
 
 /// 交付队列（接收侧 → AsyncRead）
 const DELIVER_QUEUE: usize = 256;
@@ -108,10 +108,7 @@ impl AsyncWrite for UdpStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         // 关闭写端：会话会在发完队列与 FIN 后自行退出
         self.write_tx = None;
         Poll::Ready(Ok(()))
@@ -129,9 +126,7 @@ pub(crate) struct SessionArgs {
 }
 
 /// 启动会话 task，返回上层流与驱动句柄
-pub(crate) fn spawn_session(
-    args: SessionArgs,
-) -> (UdpStream, JoinHandle<crate::LinkerResult<()>>) {
+pub(crate) fn spawn_session(args: SessionArgs) -> (UdpStream, JoinHandle<crate::LinkerResult<()>>) {
     let SessionArgs { socket, peer, conn_id, cfg, is_server, inbound, established_tx } = args;
     let (deliver_tx, read_rx) = mpsc::channel::<Bytes>(DELIVER_QUEUE);
     let (write_tx, write_rx) = mpsc::channel::<Bytes>(WRITE_QUEUE);
@@ -151,12 +146,7 @@ pub(crate) fn spawn_session(
         payload_max,
         fec_tx: build_fec_sender(&cfg, payload_max),
         fec_rx: build_fec_receiver(&cfg, payload_max),
-        pacer: Pacer::new(
-            cfg.pacing.enabled,
-            cfg.pacing.gain,
-            cfg.pacing.max_rate_mbps,
-            now,
-        ),
+        pacer: Pacer::new(cfg.pacing.enabled, cfg.pacing.gain, cfg.pacing.max_rate_mbps, now),
         cfg,
         is_server,
         start: now,
@@ -398,9 +388,8 @@ impl Session {
             }
             if now >= self.handshake_deadline {
                 if let Some(tx) = self.established_tx.take() {
-                    let _ = tx.send(Err(crate::LinkerError::Connection(
-                        "udp handshake timeout".into(),
-                    )));
+                    let _ = tx
+                        .send(Err(crate::LinkerError::Connection("udp handshake timeout".into())));
                 }
                 return Err(crate::LinkerError::Connection("udp handshake timeout".into()));
             }
@@ -640,8 +629,7 @@ impl Session {
                 self.peer_fin = true;
             }
             PacketType::Fec => {
-                let Some((group_id, idx, _shard_len, data)) =
-                    fec::decode_parity_payload(payload)
+                let Some((group_id, idx, _shard_len, data)) = fec::decode_parity_payload(payload)
                 else {
                     return;
                 };
@@ -667,7 +655,9 @@ impl Session {
         for chunk in chunks {
             match self.deliver_tx.try_send(chunk) {
                 Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(chunk)) => self.deliver_pending.push_back(chunk),
+                Err(mpsc::error::TrySendError::Full(chunk)) => {
+                    self.deliver_pending.push_back(chunk)
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.closed = true;
                     return;
@@ -710,11 +700,7 @@ impl Session {
         let rtt = self.send.rtt().map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
         metrics::gauge!("linkerd_transport_udp_rtt_ms").set(rtt);
         let sent = self.send.sent_total();
-        let loss = if sent == 0 {
-            0.0
-        } else {
-            self.send.retransmit_total() as f64 / sent as f64
-        };
+        let loss = if sent == 0 { 0.0 } else { self.send.retransmit_total() as f64 / sent as f64 };
         metrics::gauge!("linkerd_transport_udp_loss_ratio").set(loss);
         metrics::gauge!("linkerd_transport_udp_delivery_mbps")
             .set(self.send.delivery_rate() * 8.0 / 1_000_000.0);

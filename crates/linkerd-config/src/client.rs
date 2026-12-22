@@ -37,6 +37,17 @@ pub struct Common {
     /// 隧道传输方式：tcp（默认）/ udp
     #[serde(default)]
     pub transport: TransportMode,
+    /// UDP 传输时连接服务端的 UDP 端口（默认与 `server_port` 相同）
+    ///
+    /// 服务端若配置了 `bind_udp_port` 且与 `bind_port` 不同号，这里必须填同一个值。
+    pub udp_port: Option<u16>,
+}
+
+impl Common {
+    /// UDP 传输实际使用的端口
+    pub fn effective_udp_port(&self) -> u16 {
+        self.udp_port.unwrap_or(self.server_port)
+    }
 }
 
 fn default_server_port() -> u16 {

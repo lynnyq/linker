@@ -744,6 +744,13 @@ async fn handle_register_proxy(
             info!(name = %req.proxy_name, "stcp/xtcp proxy registered (no port exposed)");
             Ok((true, 0, String::new(), String::new()))
         }
+        "socks" => {
+            // SOCKS 由 client 本地监听，server 不暴露端口：
+            // 若走 setup_proxy，会在 server 上白开一个 TCP 端口，
+            // 流量回到 client 的 SOCKS 监听器上又被当成后端，握手必然失败。
+            info!(name = %req.proxy_name, "socks proxy registered (no port exposed)");
+            Ok((true, 0, String::new(), String::new()))
+        }
         "udp" => {
             let port =
                 setup_udp_proxy(session_id, open_tx.clone(), udp_registry, req, dashboard).await?;

@@ -29,8 +29,8 @@
 //! ```
 
 pub mod fec;
-pub mod packet;
 pub mod pacing;
+pub mod packet;
 pub mod reliable;
 pub mod stream;
 
@@ -103,12 +103,7 @@ impl Default for UdpTransportConfig {
             keepalive_ms: 15_000,
             idle_timeout_ms: 60_000,
             handshake_timeout_ms: 5_000,
-            fec: FecSettings {
-                enabled: false,
-                data_shards: 8,
-                parity_shards: 2,
-                adaptive: true,
-            },
+            fec: FecSettings { enabled: false, data_shards: 8, parity_shards: 2, adaptive: true },
             pacing: PacingSettings { enabled: false, max_rate_mbps: 100, gain: 1.25 },
         }
     }
@@ -122,7 +117,10 @@ impl UdpTransportConfig {
 
     pub fn validate(&self) -> LinkerResult<()> {
         if !(576..=1500).contains(&self.mtu) {
-            return Err(LinkerError::Config(format!("transport.udp.mtu out of range: {}", self.mtu)));
+            return Err(LinkerError::Config(format!(
+                "transport.udp.mtu out of range: {}",
+                self.mtu
+            )));
         }
         if (self.window as usize) < 64 * 1024 {
             return Err(LinkerError::Config(format!(
@@ -140,7 +138,9 @@ impl UdpTransportConfig {
             return Err(LinkerError::Config("transport.udp.pacing.gain must be > 0".into()));
         }
         if self.pacing.max_rate_mbps == 0 {
-            return Err(LinkerError::Config("transport.udp.pacing.max_rate_mbps must be > 0".into()));
+            return Err(LinkerError::Config(
+                "transport.udp.pacing.max_rate_mbps must be > 0".into(),
+            ));
         }
         Ok(())
     }
@@ -257,13 +257,8 @@ impl UdpListener {
             Arc::new(Mutex::new(HashMap::new()));
         let (accept_tx, accept_rx) = mpsc::channel(64);
 
-        let task = tokio::spawn(dispatch_loop(
-            socket,
-            local,
-            cfg.clone(),
-            sessions.clone(),
-            accept_tx,
-        ));
+        let task =
+            tokio::spawn(dispatch_loop(socket, local, cfg.clone(), sessions.clone(), accept_tx));
 
         info!(bind = %local, "udp listener started");
         Ok(UdpListener { local, cfg, sessions, accept_rx, task })

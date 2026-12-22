@@ -17,8 +17,8 @@
 //!   - 默认绑定 127.0.0.1:1080，只允许本机应用访问
 //!   - 可以配置 SOCKS 用户名/密码认证（可选）
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use linkerd_core::{DashboardState, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
@@ -34,6 +34,17 @@ use tracing::{info, warn};
 /// Client 开 yamux stream 的请求通道（和 linkerd-yamux 保持一致的类型别名）
 pub type OpenSender =
     mpsc::Sender<tokio::sync::oneshot::Sender<Result<YamuxStream, yamux::ConnectionError>>>;
+
+/// 当前活跃会话的 open_tx 共享槽位
+///
+/// listener 只在进程启动时 bind 一次，重连时由新会话刷新槽位，
+/// 避免旧会话的 listener 长期占用端口、或继续用已断开的会话开流。
+pub type SharedOpenSender = Arc<Mutex<Option<OpenSender>>>;
+
+/// 新建一个空的共享槽位
+pub fn shared_open_sender() -> SharedOpenSender {
+    Arc::new(Mutex::new(None))
+}
 
 static CONN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -94,13 +105,12 @@ impl Default for SocksConfig {
     }
 }
 
-/// 启动 SOCKS5 代理 listener
+/// 启动 SOCKS5 代理 listener（进程生命周期内只调用一次）
 ///
-/// Client 侧调用：传入 yamux client connection 的 open_tx 通道
-/// 每个 SOCKS5 CONNECT 请求都会开一条新的 yamux outbound stream
+/// `opener` 指向当前活跃会话的 open_tx；会话重连时由上层刷新，listener 不重启。
 pub async fn start_socks_proxy(
     config: SocksConfig,
-    open_tx: OpenSender,
+    opener: SharedOpenSender,
     proxy_name: String,
 ) -> LinkerResult<()> {
     let listener = TcpListener::bind(&config.bind_addr).await?;
@@ -130,12 +140,12 @@ pub async fn start_socks_proxy(
             }
         };
 
-        let open_tx = open_tx.clone();
+        let opener = opener.clone();
         let config = config.clone();
         let proxy_name = proxy_name.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_socks_client(client_stream, open_tx, config, proxy_name).await {
+            if let Err(e) = handle_socks_client(client_stream, opener, config, proxy_name).await {
                 warn!("SOCKS client handler error: {e}");
             }
         });
@@ -148,7 +158,7 @@ pub async fn start_socks_proxy(
 
 async fn handle_socks_client(
     mut client: tokio::net::TcpStream,
-    open_tx: OpenSender,
+    opener: SharedOpenSender,
     config: SocksConfig,
     proxy_name: String,
 ) -> LinkerResult<()> {
@@ -192,6 +202,17 @@ async fn handle_socks_client(
         target_addr: target_addr.clone(),
         target_port: target_port as u32,
         proxy_name,
+    };
+
+    // 取当前活跃会话的 open_tx（重连时上层刷新此槽位）
+    let open_tx = {
+        let guard = opener.lock().expect("socks opener poisoned");
+        guard.clone()
+    };
+    let Some(open_tx) = open_tx else {
+        warn!(target = %target_addr, "no active tunnel session, rejecting SOCKS CONNECT");
+        send_reply(&mut client, REPLY_GENERAL_FAILURE).await;
+        return Ok(());
     };
 
     let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();

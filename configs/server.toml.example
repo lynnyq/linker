@@ -14,6 +14,10 @@ bind_port = 7000
 # cert_file = "/etc/linkerd/cert.pem"
 # key_file = "/etc/linkerd/key.pem"
 
+# 隧道传输方式（默认 tcp，行为与旧版本一致）
+# 跨境/高丢包链路可改 udp；TCP 端口仍会监听以便 client 回退
+# transport = "udp"
+
 [dashboard]
 addr = "127.0.0.1"
 port = 7002
@@ -24,3 +28,20 @@ port = 7002
 enabled = true
 addr = "127.0.0.1"
 port = 7003
+
+# ---- UDP 传输层（transport = "udp" 时才读取）----
+# [transport.udp]
+# mtu = 1200                # 公网保持 1200，避免 PMTU 黑洞
+# window = 4194304          # 接收窗口 4 MiB
+# keepalive_ms = 15000
+#
+# [transport.udp.fec]       # 分组纠错，丢包链路建议开启
+# enabled = true
+# data_shards = 8
+# parity_shards = 2
+#
+# [transport.udp.pacing]    # 发送节奏，默认关闭
+# enabled = false
+# max_rate_mbps = 100
+# gain = 1.25
+

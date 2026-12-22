@@ -8,6 +8,12 @@ server_port = 7000
 # tls_enable = true
 # client_id = "my-machine-01"
 
+# 隧道传输方式（默认 tcp；必须与 server 一致才能走 UDP）
+# 可选值 tcp | udp；udp 握手失败会自动回退 TCP
+# transport = "udp"
+# UDP 端口（默认等于 server_port；server 的 bind_udp_port 不同号时必须填一致）
+# udp_port = 7001
+
 # TCP 代理 - 将内网 SSH 暴露到公网
 [[proxies]]
 name = "ssh"
@@ -50,3 +56,32 @@ local_port = 1080             # SOCKS5 标准端口
 # 留空则 NO_AUTH；如果想局域网其他设备也能连 + 加认证：
 # local_ip = "0.0.0.0"
 # secret_key = "your-socks-password"
+
+# ---- UDP 传输层参数（transport = "udp" 时才读取）----
+# [transport.udp]
+# mtu = 1200
+# window = 4194304
+# keepalive_ms = 15000
+# handshake_timeout_ms = 5000
+# fallback_to_tcp = true     # UDP 握手失败自动退回 TCP
+#
+# [transport.udp.fec]
+# enabled = true
+# data_shards = 8
+# parity_shards = 2
+# adaptive = true
+#
+# [transport.udp.pacing]
+# enabled = false
+# max_rate_mbps = 100
+# gain = 1.25
+
+# 只想让个别代理走 UDP 时（无需改 [common] transport）
+# [[proxies]]
+# name = "rdp"
+# type = "tcp"
+# local_ip = "127.0.0.1"
+# local_port = 3389
+# remote_port = 63389
+# transport = "udp"
+
