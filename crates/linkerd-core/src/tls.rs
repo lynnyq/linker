@@ -50,16 +50,27 @@ pub fn build_connector(
     client_cert_file: Option<&str>,
     client_key_file: Option<&str>,
 ) -> LinkerResult<Arc<TlsConnector>> {
+    // 信任根分三种场景：
+    //  1. insecure=true   → 跳过验证（RootCertStore 为空）
+    //  2. ca_file=None    → 加载 Mozilla 根证书（公开 CA 签发的 server 证书）
+    //  3. ca_file=Some(…) → 只加载用户指定的 CA 证书（自签/私钥体系）
     let root_store = if insecure {
         RootCertStore::empty()
     } else {
-        let mut store = RootCertStore::empty();
-        if let Some(ca) = ca_file {
-            for c in load_pem_certs(ca)? {
-                store.add(c).map_err(|e| LinkerError::Tls(e.to_string()))?;
+        match ca_file {
+            None => {
+                // 场景 2：webpki-roots（Mozilla 根）覆盖 Let's Encrypt / DigiCert / GlobalSign 等主流公开 CA
+                RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+            }
+            Some(ca) => {
+                // 场景 3：仅信任用户指定的 CA（自签/企业私钥体系），不混入公开根
+                let mut s = RootCertStore::empty();
+                for c in load_pem_certs(ca)? {
+                    s.add(c).map_err(|e| LinkerError::Tls(e.to_string()))?;
+                }
+                s
             }
         }
-        store
     };
 
     let provider = default_provider()?;

@@ -364,9 +364,33 @@ fn main() {
 ## 6. TLS 证书生成（本地测试用）
 
 ```bash
-# 生成自签名证书
-openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt \
-  -days 365 -subj "/CN=localhost"
+# 生成自签名 server 证书（本地测试用，单证书即当 CA 又当 server）
+# 用最小临时 config 文件屏蔽系统默认 openssl.cnf，避免扩展重复
+cat > /tmp/linker-dev.cnf <<'EOF'
+[req]
+distinguished_name = req_dn
+prompt = no
+x509_extensions = v3_ext
+
+[req_dn]
+CN = localhost
+
+[v3_ext]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+EOF
+
+openssl req -x509 -newkey rsa:2048 -sha256 -days 365 -nodes \
+  -keyout server.key -out server.crt \
+  -config /tmp/linker-dev.cnf
+
+# 验证：Version: 3 且 Basic Constraints 只出现一次
+openssl x509 -in server.crt -text -noout | head -3
+openssl x509 -in server.crt -text -noout | grep -c "Basic Constraints"   # 应输出 1
 
 # 或者用 mkcert（更方便）
 brew install mkcert

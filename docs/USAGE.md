@@ -868,23 +868,108 @@ export https_proxy=socks5h://127.0.0.1:1080
 
 ### 自签证书生成
 
+> **⚠️ 三个必踩坑，每个都能导致 rustls/webpki 握手失败**：
+> 1. **不要用 `-config /dev/null`**：老 OpenSSL（CentOS/RHEL 系）`req -x509` 强制要求 config 有 `distinguished_name` 段，
+>    空文件会报 `unable to find 'distinguished_name' in config`。改用最小临时 config 文件即可屏蔽系统默认。
+> 2. **所有命令带 `-addext` / `-extfile`**：老 OpenSSL（macOS 自带）不带扩展会产出 **v1 证书**，
+>    webpki 只接受 v3 → `UnsupportedCertVersion`
+> 3. **extfile 必须覆盖完整扩展集**：缺 `subjectKeyIdentifier` / `authorityKeyIdentifier` 会让验链失败
+
+**Step 0：写一个最小临时 config 文件**（只含必需字段，屏蔽系统默认 openssl.cnf 的扩展注入）
+
 ```bash
-# 生成 Server 证书 + CA
-openssl req -x509 -newkey rsa:4096 -keyout ca.key -out ca.pem \
-  -days 3650 -nodes -subj "/CN=Linker CA"
+cat > /tmp/linker-ca.cnf <<'EOF'
+[req]
+distinguished_name = req_dn
+prompt = no
+x509_extensions = v3_ca
 
-openssl req -newkey rsa:2048 -keyout server.key -out server.csr \
-  -nodes -subj "/CN=your-server.com"
+[req_dn]
+CN = Linker CA
 
-openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
-  -out server.pem -days 365
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+```
 
-# Client 证书（mTLS 需要）
-openssl req -newkey rsa:2048 -keyout client.key -out client.csr \
-  -nodes -subj "/CN=my-client"
+```bash
+# ---- 1. CA 根证书 ----
+openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
+  -keyout ca.key -out ca.pem \
+  -config /tmp/linker-ca.cnf
 
-openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
-  -out client.pem -days 365
+# ---- 2. Server 证书（由 CA 签发）----
+# 把 SAN 换成你的 server 实际地址；IP 连接必须写 IP Address
+cat > /tmp/linker-server.cnf <<'EOF'
+[req]
+distinguished_name = req_dn
+prompt = no
+
+[req_dn]
+CN = your-server.com
+
+[v3_ext]
+subjectAltName = DNS:your-server.com,IP:38.55.124.145
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+EOF
+
+openssl req -newkey rsa:2048 -nodes \
+  -keyout server.key -out server.csr \
+  -config /tmp/linker-server.cnf
+
+openssl x509 -req -sha256 -days 365 \
+  -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out server.pem \
+  -extfile /tmp/linker-server.cnf -extensions v3_ext
+
+# ---- 3. Client 证书（mTLS 才需要，由 CA 签发）----
+cat > /tmp/linker-client.cnf <<'EOF'
+[req]
+distinguished_name = req_dn
+prompt = no
+
+[req_dn]
+CN = my-client
+
+[v3_ext]
+extendedKeyUsage = clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+EOF
+
+openssl req -newkey rsa:2048 -nodes \
+  -keyout client.key -out client.csr \
+  -config /tmp/linker-client.cnf
+
+openssl x509 -req -sha256 -days 365 \
+  -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out client.pem \
+  -extfile /tmp/linker-client.cnf -extensions v3_ext
+```
+
+**验证生成的证书**（必须全部通过）：
+
+```bash
+# ① v3 版本（不是 v1）
+openssl x509 -in server.pem -text -noout | head -3
+# 应看到: Version: 3 (0x2)
+
+# ② 无重复扩展（同一个扩展名只出现一次）
+openssl x509 -in ca.pem -text -noout | grep -c "Basic Constraints"
+# 应输出 1（不是 2）
+
+# ③ CA 链完整（server 的 AKI == ca 的 SKI）
+openssl x509 -in ca.pem -text -noout | grep "Subject Key Identifier" -A1
+openssl x509 -in server.pem -text -noout | grep "Authority Key Identifier" -A1
+# 两行的 keyid 应一致
+
+# ④ OpenSSL 验证链通
+openssl verify -CAfile ca.pem server.pem
+# 应输出: server.pem: OK
 ```
 
 ### Server 端 TLS
