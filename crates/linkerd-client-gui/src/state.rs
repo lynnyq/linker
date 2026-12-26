@@ -8,12 +8,12 @@ use linkerd_client::SessionController;
 use linkerd_config::client::ClientConfig;
 use serde::Serialize;
 use tauri::Wry;
-use tauri::menu::{CheckMenuItem, MenuItem};
+use tauri::menu::{CheckMenuItem, MenuItem, Submenu};
 use tokio::sync::RwLock;
 
 use crate::logging::LogBuffer;
 use crate::profiles::ProfileStore;
-use crate::settings::Settings;
+use crate::settings::{Settings, WindowBounds};
 
 /// 连接阶段（前端只渲染，不推断）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -111,7 +111,13 @@ impl GuiStatus {
 pub struct TrayHandles {
     pub status: MenuItem<Wry>,
     pub toggle: MenuItem<Wry>,
+    /// 「切换配置」子菜单：配置档增删/改名时整体重建
+    pub profiles: Submenu<Wry>,
+    pub profile_items: Vec<CheckMenuItem<Wry>>,
+    /// 与 `profile_items` 一一对应的配置档 id（占位项为 `none`）
+    pub profile_ids: Vec<String>,
     pub close_to_tray: CheckMenuItem<Wry>,
+    pub autostart: CheckMenuItem<Wry>,
 }
 
 pub struct AppState {
@@ -124,6 +130,8 @@ pub struct AppState {
     pub settings_path: PathBuf,
     /// 关闭窗口行为的同步快照（窗口事件回调里不能 await）
     close_to_tray: AtomicBool,
+    /// 窗口几何的同步快照（Resized/Moved 回调里不能 await）
+    window_bounds: Mutex<Option<WindowBounds>>,
     pub tray: Mutex<Option<TrayHandles>>,
 }
 
@@ -140,6 +148,7 @@ impl AppState {
         let settings_path = config_dir.join("settings.json");
         let settings = Settings::load(&settings_path);
         let close_to_tray = AtomicBool::new(settings.close_to_tray);
+        let window_bounds = Mutex::new(settings.window);
         let logs = LogBuffer::new(log_dir.join("app.log"));
 
         Ok(AppState {
@@ -151,6 +160,7 @@ impl AppState {
             config_dir,
             settings_path,
             close_to_tray,
+            window_bounds,
             tray: Mutex::new(None),
         })
     }
@@ -161,6 +171,43 @@ impl AppState {
 
     pub fn set_close_to_tray(&self, value: bool) {
         self.close_to_tray.store(value, Ordering::Relaxed);
+    }
+
+    /// 启动时用于恢复窗口几何
+    pub fn initial_window(&self) -> Option<WindowBounds> {
+        *self.window_bounds.lock().expect("window bounds mutex")
+    }
+
+    /// 窗口事件回调里只更新内存，退出/关闭时再落盘
+    pub fn remember_window(&self, bounds: WindowBounds) {
+        *self.window_bounds.lock().expect("window bounds mutex") = Some(bounds);
+    }
+
+    /// 把窗口几何合并进 settings 并落盘（同步上下文安全）
+    pub fn persist_window(&self) {
+        let Some(bounds) = self.initial_window() else { return };
+        let Ok(mut settings) = self.settings.try_write() else { return };
+        if settings.window == Some(bounds) {
+            return;
+        }
+        settings.window = Some(bounds);
+        let snapshot = settings.clone();
+        drop(settings);
+        self.persist_settings(&snapshot);
+    }
+
+    /// 同步上下文里改设置（setup / 窗口事件回调），锁被占用时返回 None
+    pub fn with_settings_mut<R>(&self, f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
+        let mut guard = self.settings.try_write().ok()?;
+        Some(f(&mut guard))
+    }
+
+    /// 把当前设置落盘（同步上下文用）
+    pub fn persist_settings_now(&self) {
+        let Ok(guard) = self.settings.try_read() else { return };
+        let snapshot = guard.clone();
+        drop(guard);
+        self.persist_settings(&snapshot);
     }
 
     /// 把当前设置落盘（失败只记日志，不打断界面）

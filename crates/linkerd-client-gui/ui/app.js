@@ -20,6 +20,9 @@ const state = {
   filterLevel: "info",
   search: "",
   configDir: "",
+  // 流量：每秒一个样本，保留 120 个点；rates 按代理名索引
+  samples: [],
+  rates: {},
 };
 
 // 编辑态：mode = "wizard" | "edit"
@@ -90,6 +93,7 @@ function applyTheme(mode) {
 async function setTheme(mode) {
   state.settings.theme = mode;
   applyTheme(mode);
+  drawTrafficChart();
   try {
     await invoke("update_settings", { patch: { theme: mode } });
   } catch (err) {
@@ -172,11 +176,13 @@ function renderProxies(proxies) {
         <td class="mono">${esc(p.localAddr || "—")}</td>
         <td>${p.remotePort ?? "—"}</td>
         <td>${proxyStatusCell(p)}${p.error ? ` <span class="muted tiny">${esc(p.error)}</span>` : ""}</td>
+        <td class="mono rate-cell" data-rate="${esc(p.name)}">—</td>
         <td>${formatBytes(p.bytesIn)}</td>
         <td>${formatBytes(p.bytesOut)}</td>
       </tr>`,
     )
     .join("");
+  updateRateCells();
 }
 
 function visibleLogs() {
@@ -209,6 +215,94 @@ function appendLog(line) {
   state.logs.push(line);
   if (state.logs.length > 2000) state.logs.splice(0, state.logs.length - 2000);
   if ($("page-logs").classList.contains("active")) renderLogs();
+}
+
+// ---------- 流量 ----------
+
+const TRAFFIC_POINTS = 120;
+
+function resetTraffic() {
+  state.samples = [];
+  state.rates = {};
+  $("traffic-rates").textContent = "入站 0 B/s · 出站 0 B/s";
+  updateRateCells();
+  drawTrafficChart();
+}
+
+function updateRateCells() {
+  document.querySelectorAll(".rate-cell").forEach((cell) => {
+    const rate = state.rates[cell.dataset.rate];
+    cell.textContent = rate ? `↓${formatBytes(rate.in)}/s ↑${formatBytes(rate.out)}/s` : "—";
+  });
+}
+
+function onTraffic(sample) {
+  state.rates = {};
+  (sample.proxies || []).forEach((p) => {
+    state.rates[p.name] = { in: p.inRate, out: p.outRate };
+  });
+  // 会话结束后的清零样本不进曲线
+  if ((state.status.stage || "idle") === "idle") return;
+
+  state.samples.push({ inRate: sample.inRate, outRate: sample.outRate });
+  if (state.samples.length > TRAFFIC_POINTS) {
+    state.samples.splice(0, state.samples.length - TRAFFIC_POINTS);
+  }
+  $("traffic-rates").textContent =
+    `入站 ${formatBytes(sample.inRate)}/s · 出站 ${formatBytes(sample.outRate)}/s`;
+  updateRateCells();
+  drawTrafficChart();
+}
+
+/// 手写 canvas 折线图：两条线固定 120 槽，颜色取自主题变量
+function drawTrafficChart() {
+  const canvas = $("traffic-chart");
+  if (!canvas) return;
+  const width = Math.max(240, canvas.getBoundingClientRect().width);
+  const height = 140;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const styles = getComputedStyle(document.documentElement);
+  const border = styles.getPropertyValue("--border").trim() || "#2a3350";
+  const colorIn = styles.getPropertyValue("--ok").trim() || "#22c55e";
+  const colorOut = styles.getPropertyValue("--accent").trim() || "#6c8cff";
+
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 0; i <= 4; i += 1) {
+    const y = 8 + ((height - 16) * i) / 4;
+    ctx.moveTo(0, y);
+    ctx.lineTo(width, y);
+  }
+  ctx.stroke();
+
+  const data = state.samples;
+  if (data.length < 2) return;
+  const peak = Math.max(1024, ...data.map((s) => Math.max(s.inRate, s.outRate)));
+  const stepX = (width - 2) / (TRAFFIC_POINTS - 1);
+  const start = TRAFFIC_POINTS - data.length;
+  const line = (key, color) => {
+    ctx.beginPath();
+    data.forEach((s, i) => {
+      const x = 1 + (start + i) * stepX;
+      const y = height - 8 - (s[key] / peak) * (height - 16);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  };
+  line("inRate", colorIn);
+  line("outRate", colorOut);
 }
 
 // ---------- 配置档列表 ----------
@@ -933,13 +1027,17 @@ async function bootstrap() {
 
   $("version-label").textContent = `v${data.version}`;
   $("about-version").textContent = data.version;
+  $("update-current").textContent = `v${data.version}`;
   $("about-dir").textContent = state.configDir;
   $("close-to-tray").checked = !!data.settings.closeToTray;
+  $("notifications").checked = !!data.settings.notifications;
+  $("autostart").checked = !!data.settings.autostart;
 
   applyTheme(state.settings.theme || "system");
   await loadCurrentConfig();
   renderProfiles();
   renderLogs();
+  drawTrafficChart();
 }
 
 function bindEvents() {
@@ -1103,7 +1201,36 @@ function bindEvents() {
     }
   });
 
+  $("notifications").addEventListener("change", async (e) => {
+    try {
+      state.settings = await invoke("update_settings", {
+        patch: { notifications: e.target.checked },
+      });
+    } catch (err) {
+      console.error("保存通知设置失败", err);
+      e.target.checked = !e.target.checked;
+    }
+  });
+
+  $("autostart").addEventListener("change", async (e) => {
+    try {
+      state.settings = await invoke("update_settings", {
+        patch: { autostart: e.target.checked },
+      });
+      // 以系统实际状态为准回填，失败时插件会保持原值
+      e.target.checked = !!state.settings.autostart;
+    } catch (err) {
+      console.error("设置开机自启失败", err);
+      e.target.checked = !e.target.checked;
+    }
+  });
+
+  window.addEventListener("resize", () => drawTrafficChart());
+
   $("open-dir").addEventListener("click", () => invoke("reveal_config_dir"));
+
+  $("update-check").addEventListener("click", checkUpdate);
+  $("update-install").addEventListener("click", installUpdate);
 
   $("log-level").addEventListener("change", (e) => {
     state.filterLevel = e.target.value;
@@ -1130,15 +1257,102 @@ function bindEvents() {
   });
 }
 
+// ---------- 自动更新 ----------
+
+function setUpdateStatus(text) {
+  $("update-status").textContent = text;
+}
+
+function setUpdateError(text) {
+  const banner = $("update-error");
+  banner.hidden = !text;
+  banner.textContent = text || "";
+}
+
+async function checkUpdate() {
+  const btn = $("update-check");
+  btn.disabled = true;
+  setUpdateError("");
+  setUpdateStatus("正在检查…");
+  try {
+    const info = await invoke("check_update");
+    $("update-install").hidden = !info.available;
+    setUpdateStatus(
+      info.available
+        ? `发现新版本 v${info.version}（当前 v${info.current}）`
+        : `已是最新版本（v${info.current}）`,
+    );
+  } catch (err) {
+    $("update-install").hidden = true;
+    setUpdateStatus("检查失败");
+    setUpdateError(String(err));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function installUpdate() {
+  const install = $("update-install");
+  const check = $("update-check");
+  install.disabled = true;
+  check.disabled = true;
+  setUpdateError("");
+  setUpdateStatus("正在下载…");
+  try {
+    // 成功后进程自动重启，这里正常不会返回
+    await invoke("install_update");
+  } catch (err) {
+    setUpdateStatus("安装失败");
+    setUpdateError(String(err));
+    install.disabled = false;
+    check.disabled = false;
+  }
+}
+
 async function main() {
   bindEvents();
   applyTheme(localStorage.getItem(THEME_KEY) || "system");
 
   await listen("session://state", (event) => {
+    const prevStage = state.status.stage;
     state.status = event.payload;
+    if (event.payload.stage === "idle" && prevStage !== "idle") resetTraffic();
     render();
   });
   await listen("log://line", (event) => appendLog(event.payload));
+  await listen("traffic://sample", (event) => onTraffic(event.payload));
+
+  // 托盘「切换配置」子菜单生效后同步前端
+  await listen("profiles://current", async (event) => {
+    const id = event.payload;
+    if (id === state.currentProfile) return;
+    state.currentProfile = id;
+    await loadCurrentConfig();
+    renderProfiles();
+  });
+
+  // 托盘操作的错误提示
+  await listen("app://toast", (event) => {
+    const banner = $("last-error");
+    banner.hidden = false;
+    banner.textContent = String(event.payload);
+    setTimeout(render, 4000);
+  });
+
+  // 启动静默检查发现的版本 / 下载进度
+  await listen("update://available", (event) => {
+    const info = event.payload;
+    $("update-install").hidden = false;
+    setUpdateStatus(`发现新版本 v${info.version}（当前 v${info.current}）`);
+  });
+  await listen("update://progress", (event) => {
+    const { downloaded, total } = event.payload;
+    const text =
+      total && total > 0
+        ? `${Math.min(100, Math.round((downloaded / total) * 100))}%（${formatBytes(downloaded)} / ${formatBytes(total)}）`
+        : formatBytes(downloaded);
+    setUpdateStatus(`正在下载 ${text}`);
+  });
 
   try {
     await bootstrap();

@@ -68,6 +68,20 @@
           </div>
 
           <div class="panel">
+            <div class="panel-head">
+              <h2>流量趋势</h2>
+              <span class="muted tiny" id="traffic-rates">入站 0 B/s · 出站 0 B/s</span>
+              <div class="toolbar">
+                <span class="legend"><i class="dot in"></i>入站</span>
+                <span class="legend"><i class="dot out"></i>出站</span>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="traffic-chart"></canvas>
+            </div>
+          </div>
+
+          <div class="panel">
             <div class="panel-head"><h2>代理</h2></div>
             <table class="table">
               <thead>
@@ -96,11 +110,11 @@
               <thead>
                 <tr>
                   <th>名称</th><th>类型</th><th>本地地址</th><th>远端端口</th>
-                  <th>注册状态</th><th>入站</th><th>出站</th>
+                  <th>注册状态</th><th>速率</th><th>入站</th><th>出站</th>
                 </tr>
               </thead>
               <tbody id="proxies-table">
-                <tr class="empty"><td colspan="7">尚无代理</td></tr>
+                <tr class="empty"><td colspan="8">尚无代理</td></tr>
               </tbody>
             </table>
           </div>
@@ -170,9 +184,31 @@
               <input type="checkbox" id="close-to-tray" />
             </div>
             <div class="field">
+              <label for="notifications">连接状态通知</label>
+              <input type="checkbox" id="notifications" />
+            </div>
+            <div class="field">
+              <label for="autostart">开机自启</label>
+              <input type="checkbox" id="autostart" />
+            </div>
+            <div class="field">
               <label>配置目录</label>
               <button class="secondary" id="open-dir" type="button">打开配置目录…</button>
             </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h2>更新</h2></div>
+            <div class="field"><label>当前版本</label><span class="muted" id="update-current">—</span></div>
+            <div class="field"><label>状态</label><span class="muted" id="update-status">尚未检查</span></div>
+            <div class="field">
+              <label>操作</label>
+              <span class="row">
+                <button class="secondary" id="update-check" type="button">检查更新</button>
+                <button class="primary" id="update-install" type="button" hidden>下载并安装</button>
+              </span>
+            </div>
+            <div class="banner" id="update-error" hidden></div>
           </div>
 
           <div class="panel">

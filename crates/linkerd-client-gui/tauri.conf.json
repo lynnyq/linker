@@ -28,11 +28,26 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Utility",
+    "shortDescription": "Linker 桌面客户端",
+    "longDescription": "Linker 是 frp 替代品：把内网服务安全地暴露到公网，或让本地应用通过远端服务器出网。本客户端提供配置档管理、连接控制、流量与日志查看，常驻系统托盘。",
+    "copyright": "Copyright © 2026 Linker contributors",
+    "publisher": "Linker",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.png"
+      "icons/icon.icns",
+      "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/lynnyq/linker/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI0MThENjM5QzFFQTY4NzAKUldSd2FPckJPZFlZSkVVS2xQNlJ6YmIwSnNqbkVrWkJBU09zQ20yVTRvUUI4TzNjSUxFa0FhZ2cK"
+    }
   }
 }

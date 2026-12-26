@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use linkerd_config::client::ClientConfig;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::logging::LogLine;
 use crate::profiles::ProfileMeta;
 use crate::settings::{Settings, SettingsPatch};
 use crate::state::{AppState, GuiStatus, Stage};
+use crate::update::UpdateInfo;
 
 /// 单次 `test_connect` 的最长等待时间
 const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -76,6 +77,7 @@ pub async fn get_profile(state: State<'_, AppState>, id: String) -> Result<Clien
 
 #[tauri::command]
 pub async fn save_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: Option<String>,
     name: String,
@@ -100,11 +102,13 @@ pub async fn save_profile(
         state.persist_settings(&snapshot);
     }
     tracing::info!(id = %saved.id, name = %saved.name, "配置档已保存");
+    crate::tray::sync_profiles(&app).await;
     Ok(saved)
 }
 
 #[tauri::command]
 pub async fn delete_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Vec<ProfileMeta>, String> {
@@ -121,31 +125,29 @@ pub async fn delete_profile(
     }
     let snapshot = state.settings.read().await.clone();
     state.persist_settings(&snapshot);
+    crate::tray::sync_profiles(&app).await;
     Ok(state.profiles.list())
 }
 
 #[tauri::command]
-pub async fn select_profile(state: State<'_, AppState>, id: String) -> Result<Settings, String> {
-    if state.profiles.path_of(&id).map(|p| !p.is_file()).unwrap_or(true) {
-        return Err(format!("配置档不存在: {id}"));
-    }
-    let snapshot = {
-        let mut settings = state.settings.write().await;
-        settings.last_profile = Some(id);
-        settings.clone()
-    };
-    state.persist_settings(&snapshot);
-    Ok(snapshot)
+pub async fn select_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Settings, String> {
+    do_select_profile(&app, &state, id).await
 }
 
 /// 导入任意路径的 `client.toml`：校验后复制为新的配置档
 #[tauri::command]
 pub async fn import_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<ProfileMeta, String> {
     let meta = state.profiles.import(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
     tracing::info!(name = %meta.name, "已导入配置档");
+    crate::tray::sync_profiles(&app).await;
     Ok(meta)
 }
 
@@ -322,16 +324,31 @@ pub async fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn update_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     patch: SettingsPatch,
 ) -> Result<Settings, String> {
-    do_update_settings(&state, patch).await
+    do_update_settings(&app, &state, patch).await
 }
 
 #[tauri::command]
 pub async fn reveal_config_dir(app: AppHandle) -> Result<(), String> {
     open_config_dir(&app);
     Ok(())
+}
+
+// ---- 自动更新 ----
+
+/// 手动检查更新（设置页按钮）
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    crate::update::check(&app).await
+}
+
+/// 下载并安装；成功后进程会重启，前端无需收尾
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    crate::update::install(&app).await
 }
 
 // ---- 托盘与命令共用的实现 ----
@@ -386,10 +403,36 @@ pub async fn do_disconnect(state: &AppState) -> Result<GuiStatus, String> {
     Ok(state.status.read().await.clone())
 }
 
-pub async fn do_update_settings(
+/// 切换当前配置档：前端下拉框与托盘子菜单共用同一条路径
+pub async fn do_select_profile(
+    app: &AppHandle,
     state: &AppState,
-    patch: SettingsPatch,
+    id: String,
 ) -> Result<Settings, String> {
+    if state.profiles.path_of(&id).map(|p| !p.is_file()).unwrap_or(true) {
+        return Err(format!("配置档不存在: {id}"));
+    }
+    let snapshot = {
+        let mut settings = state.settings.write().await;
+        settings.last_profile = Some(id.clone());
+        settings.clone()
+    };
+    state.persist_settings(&snapshot);
+    tracing::info!(profile = %id, "已切换配置档");
+    crate::tray::sync_profiles(app).await;
+    let _ = app.emit("profiles://current", id);
+    Ok(snapshot)
+}
+
+pub async fn do_update_settings(
+    app: &AppHandle,
+    state: &AppState,
+    mut patch: SettingsPatch,
+) -> Result<Settings, String> {
+    if let Some(enabled) = patch.autostart {
+        let actual = apply_autostart(app, enabled).map_err(|e| format!("设置开机自启失败：{e}"))?;
+        patch.autostart = Some(actual);
+    }
     let snapshot = {
         let mut settings = state.settings.write().await;
         settings.apply(patch);
@@ -398,6 +441,28 @@ pub async fn do_update_settings(
     };
     state.persist_settings(&snapshot);
     Ok(snapshot)
+}
+
+/// 开启/关闭开机自启，返回插件报告的实际状态
+pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+
+    let manager = app.autolaunch();
+    let result = if enabled { manager.enable() } else { manager.disable() };
+    result.map_err(|e| e.to_string())?;
+    Ok(manager.is_enabled().unwrap_or(enabled))
+}
+
+/// 启动时以插件实际状态为准，修正 settings.json 里的快照
+pub fn sync_autostart(app: &AppHandle, settings: &mut Settings) {
+    use tauri_plugin_autostart::ManagerExt;
+
+    if let Ok(actual) = app.autolaunch().is_enabled()
+        && settings.autostart != actual
+    {
+        tracing::info!(autostart = actual, "开机自启状态以系统为准");
+        settings.autostart = actual;
+    }
 }
 
 /// 在系统文件管理器中打开配置目录

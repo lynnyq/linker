@@ -1,4 +1,6 @@
-//! SessionEvent → 前端事件 + 派生 UI 状态 + 托盘同步
+//! SessionEvent → 前端事件 + 派生 UI 状态 + 托盘同步 + 系统通知
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -9,6 +11,9 @@ use linkerd_client::SessionEvent;
 
 use crate::state::{AppState, GuiStatus, ProxyStage, ProxyStatus, Stage};
 use crate::tray;
+
+/// 「断线」通知每次会话只弹一次，避免重连时刷屏
+static DISCONNECT_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 /// 订阅控制器事件，转成 `session://event` 与 `session://state`
 pub fn spawn(app: AppHandle) {
@@ -48,7 +53,57 @@ async fn handle(app: &AppHandle, event: SessionEvent) {
         let _ = app.emit("session://event", event_payload(&event));
         let _ = app.emit("session://state", &*status);
     }
+    maybe_notify(app, &event).await;
     tray::sync(app).await;
+}
+
+/// 连接建立 / 意外断开 / 连续重连失败时弹系统通知（用户主动停止不打扰）
+async fn maybe_notify(app: &AppHandle, event: &SessionEvent) {
+    use tauri_plugin_notification::NotificationExt;
+
+    match event {
+        SessionEvent::Connected { .. } => {
+            DISCONNECT_NOTIFIED.store(false, Ordering::SeqCst);
+        }
+        SessionEvent::Stopped => {
+            DISCONNECT_NOTIFIED.store(false, Ordering::SeqCst);
+            return;
+        }
+        _ => {}
+    }
+
+    let state = app.state::<AppState>();
+    if !state.settings.read().await.notifications {
+        return;
+    }
+
+    let (title, body) = match event {
+        SessionEvent::Connected { .. } => {
+            let id = state.settings.read().await.last_profile.clone();
+            let name = id
+                .and_then(|id| state.profiles.list().into_iter().find(|m| m.id == id))
+                .map(|m| m.name)
+                .unwrap_or_else(|| "服务器".into());
+            ("Linker 已连接", format!("已连接到 {name}"))
+        }
+        SessionEvent::Disconnected { reason, retry_in_ms: Some(_) } => {
+            if DISCONNECT_NOTIFIED.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            ("Linker 连接断开", format!("{reason}，正在自动重连"))
+        }
+        SessionEvent::Disconnected { reason, retry_in_ms: None } => {
+            ("Linker 已停止重连", reason.clone())
+        }
+        SessionEvent::Reconnecting { attempt: 3, .. } => {
+            ("Linker 重连失败", "已连续重连 3 次仍未成功，请检查网络或服务器".into())
+        }
+        _ => return,
+    };
+
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        tracing::debug!("发送系统通知失败: {e}");
+    }
 }
 
 /// 事件 → 状态机的唯一落点

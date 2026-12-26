@@ -462,7 +462,113 @@ docker build -t linkerd-server:latest --features full .
 
 ---
 
-## 10. 完整编译 Checklist
+## 10. Tauri 桌面客户端构建
+
+GUI 在 `crates/linkerd-client-gui`：Tauri 2 + 静态 HTML/CSS/JS，**不引入 Node**，前端文件就是 `ui/` 下三件套。
+
+### 10.1 一次性准备
+
+```bash
+# 打包、生成图标、生成更新签名密钥都需要它
+cargo install tauri-cli --version "^2" --locked
+cargo tauri --version
+```
+
+macOS 还需 `xcode-select --install`。
+
+### 10.2 开发与打包
+
+tauri-cli 会就近找 `tauri.conf.json`，所以要先进入 crate 目录：
+
+```bash
+cd crates/linkerd-client-gui
+
+cargo tauri dev      # 调试运行（直接读 ui/ 静态文件，没有 dev server）
+cargo tauri build    # 出安装包
+```
+
+产物在 workspace 根目录的 `target/release/bundle/`：
+
+```
+bundle/dmg/Linker_0.1.0_aarch64.dmg        # macOS
+bundle/msi/Linker_0.1.0_x64_en-US.msi      # Windows
+bundle/nsis/Linker_0.1.0_x64-setup.exe
+bundle/deb/linker_0.1.0_amd64.deb          # Linux
+bundle/appimage/linker_0.1.0_amd64.AppImage
+```
+
+只想快速验证能否编过，用普通 cargo 命令即可：
+
+```bash
+cargo build -p linkerd-client-gui
+cargo clippy -p linkerd-client-gui --all-targets -- -D warnings
+```
+
+### 10.3 图标
+
+```bash
+cd crates/linkerd-client-gui
+cargo tauri icon icons/icon.png
+```
+
+会生成 `icon.icns`、`icon.ico`、各尺寸 `*x*.png` 与 Windows Store 用的 `Square*Logo.png`。
+托盘三态图标 `icons/tray-{idle,ok,warn}.png` 是独立小图（16 像素级），不参与 `tauri icon` 生成，改设计时手工替换。
+
+### 10.4 Linux 依赖
+
+打包机需要：
+
+```bash
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev \
+  librsvg2-dev \
+  libgtk-3-dev \
+  patchelf
+```
+
+Ubuntu 22.04 才有 `libwebkit2gtk-4.1`；20.04 只有 4.0，Tauri 2 无法使用。
+
+### 10.5 自动更新签名
+
+更新包必须签名，客户端用内置公钥校验：
+
+```bash
+cargo tauri signer generate -w ~/.tauri/linker.key
+```
+
+- 输出的**公钥**写进 `tauri.conf.json` → `plugins.updater.pubkey`
+- **私钥** `~/.tauri/linker.key` 不要入库；CI 里放 secrets：
+  `TAURI_SIGNING_PRIVATE_KEY`（私钥文件内容）、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+- `bundle.createUpdaterArtifacts: true` 才会额外产出 `*.sig` 与 `latest.json`
+- 更新端点：`https://github.com/lynnyq/linker/releases/latest/download/latest.json`
+
+本地没有私钥时也能正常开发，只是打不出可用的签名产物（更新检查会报签名相关错误）。
+
+### 10.6 CI 三平台发布
+
+[.github/workflows/release.yml](../.github/workflows/release.yml)：推送 `v*` tag 触发，matrix 覆盖
+`macos-14`（aarch64 + x86_64）、`windows-latest`、`ubuntu-22.04`，由 `tauri-apps/tauri-action@v0`
+构建并把安装包、`.sig`、`latest.json` 一起发到 **draft Release**，人工检查后发布。
+
+首次打 tag 前先确认仓库 secrets 已配置好签名私钥，否则更新产物不可用。
+
+### 10.7 macOS 未签名包
+
+本地 `cargo tauri build` 没有开发者证书，dmg 里的 `.app` 是未签名/未公证的：拷到其他机器后需要
+右键「打开」或在「系统设置 → 隐私与安全性」里放行。要免掉这一步，得配置 Apple Developer ID 证书并公证：
+
+```bash
+export APPLE_CERTIFICATE="<base64 p12>"
+export APPLE_CERTIFICATE_PASSWORD="..."
+export APPLE_SIGNING_IDENTITY="Developer ID Application: ..."
+export APPLE_ID="..." APPLE_PASSWORD="..." APPLE_TEAM_ID="..."
+cargo tauri build
+```
+
+---
+
+## 11. 完整编译 Checklist
 
 Release 构建前检查：
 

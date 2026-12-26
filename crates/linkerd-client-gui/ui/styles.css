@@ -383,6 +383,45 @@ select:focus {
   color: var(--err);
 }
 
+/* ---------- 流量图 ---------- */
+
+.chart-wrap {
+  width: 100%;
+}
+
+.chart-wrap canvas {
+  display: block;
+  width: 100%;
+  height: 140px;
+}
+
+.legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.legend .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.legend .dot.in {
+  background: var(--ok);
+}
+
+.legend .dot.out {
+  background: var(--accent);
+}
+
+.rate-cell {
+  color: var(--text-muted);
+}
+
 /* ---------- 日志 ---------- */
 
 .toolbar {
