@@ -3,24 +3,32 @@
 //! 托盘菜单也复用这里的 `do_*` 函数，避免两套逻辑。
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use linkerd_config::client::ClientConfig;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use crate::logging::LogLine;
+use crate::profiles::ProfileMeta;
 use crate::settings::{Settings, SettingsPatch};
 use crate::state::{AppState, GuiStatus, Stage};
+
+/// 单次 `test_connect` 的最长等待时间
+const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
     pub version: String,
     pub config_dir: String,
-    pub config_path: Option<String>,
     pub settings: Settings,
     pub status: GuiStatus,
     pub logs: Vec<LogLine>,
+    /// 配置档列表（已清理孤儿）
+    pub profiles: Vec<ProfileMeta>,
+    /// 当前选中的配置档 id（可能已失效，前端应与 profiles 求交）
+    pub current_profile: Option<String>,
 }
 
 /// 一次拿全首屏需要的数据
@@ -28,18 +36,21 @@ pub struct Bootstrap {
 pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, String> {
     let settings = state.settings.read().await.clone();
     let status = state.status.read().await.clone();
+    let profiles = state.profiles.list();
     tracing::info!(
         theme = %settings.theme,
-        config = ?settings.last_config_path,
+        profile = ?settings.last_profile,
+        profiles = profiles.len(),
         "前端已拉取首屏数据"
     );
     Ok(Bootstrap {
         version: env!("CARGO_PKG_VERSION").to_string(),
         config_dir: state.config_dir.display().to_string(),
-        config_path: settings.last_config_path.clone(),
-        logs: state.logs.tail(0),
+        current_profile: settings.last_profile.clone(),
         settings,
         status,
+        logs: state.logs.tail(0),
+        profiles,
     })
 }
 
@@ -50,12 +61,229 @@ pub async fn frontend_ready(window: tauri::WebviewWindow) -> Result<(), String> 
     window.set_focus().map_err(|e| e.to_string())
 }
 
+// ---- 配置档 ----
+
+#[tauri::command]
+pub async fn list_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileMeta>, String> {
+    Ok(state.profiles.list())
+}
+
+/// 读取配置档内容（snake_case 字段，与 TOML 一一对应）
+#[tauri::command]
+pub async fn get_profile(state: State<'_, AppState>, id: String) -> Result<ClientConfig, String> {
+    state.profiles.load(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_profile(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    config: ClientConfig,
+) -> Result<ProfileMeta, String> {
+    let saved = match id {
+        Some(id) => state.profiles.update(&id, &name, &config),
+        None => state.profiles.create(&name, &config),
+    }
+    .map_err(|e| e.to_string())?;
+
+    let mut became_current = false;
+    {
+        let mut settings = state.settings.write().await;
+        if settings.last_profile.as_deref().is_none_or(|cur| cur == saved.id) {
+            settings.last_profile = Some(saved.id.clone());
+            became_current = true;
+        }
+    }
+    if became_current {
+        let snapshot = state.settings.read().await.clone();
+        state.persist_settings(&snapshot);
+    }
+    tracing::info!(id = %saved.id, name = %saved.name, "配置档已保存");
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn delete_profile(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<ProfileMeta>, String> {
+    if state.controller.is_running() {
+        return Err("请先断开当前会话".into());
+    }
+    state.profiles.delete(&id).map_err(|e| e.to_string())?;
+
+    {
+        let mut settings = state.settings.write().await;
+        if settings.last_profile.as_deref() == Some(id.as_str()) {
+            settings.last_profile = None;
+        }
+    }
+    let snapshot = state.settings.read().await.clone();
+    state.persist_settings(&snapshot);
+    Ok(state.profiles.list())
+}
+
+#[tauri::command]
+pub async fn select_profile(state: State<'_, AppState>, id: String) -> Result<Settings, String> {
+    if state.profiles.path_of(&id).map(|p| !p.is_file()).unwrap_or(true) {
+        return Err(format!("配置档不存在: {id}"));
+    }
+    let snapshot = {
+        let mut settings = state.settings.write().await;
+        settings.last_profile = Some(id);
+        settings.clone()
+    };
+    state.persist_settings(&snapshot);
+    Ok(snapshot)
+}
+
+/// 导入任意路径的 `client.toml`：校验后复制为新的配置档
+#[tauri::command]
+pub async fn import_profile(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ProfileMeta, String> {
+    let meta = state.profiles.import(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+    tracing::info!(name = %meta.name, "已导入配置档");
+    Ok(meta)
+}
+
+#[tauri::command]
+pub async fn export_profile(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<(), String> {
+    state.profiles.export(&id, std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+    tracing::info!(id = %id, path = %path, "已导出配置档");
+    Ok(())
+}
+
+/// 只校验不落盘：返回给表单做字段级回显
+#[tauri::command]
+pub async fn validate_profile(config: ClientConfig) -> Result<(), String> {
+    config.validate().map_err(|e| e.to_string())
+}
+
+// ---- 校验与探测 ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub name: String,
+    pub addr: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// 探测每个代理的本地后端：普通代理测连通，`socks` 测端口可用（它自己才是 listener）
+#[tauri::command]
+pub async fn probe_local_backends(config: ClientConfig) -> Result<Vec<ProbeResult>, String> {
+    let mut tasks = Vec::with_capacity(config.proxies.len());
+    for proxy in &config.proxies {
+        let addr = format!("{}:{}", proxy.local_ip, proxy.local_port);
+        let name = proxy.name.clone();
+        let is_listener = proxy.proxy_type == "socks";
+        tasks.push(tokio::spawn(async move {
+            let (ok, message) = if is_listener {
+                match tokio::time::timeout(
+                    Duration::from_millis(800),
+                    tokio::net::TcpListener::bind(&addr),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => (true, "端口可用".to_string()),
+                    Ok(Err(e)) => (false, format!("端口被占用：{e}")),
+                    Err(_) => (false, "端口探测超时".to_string()),
+                }
+            } else {
+                match tokio::time::timeout(
+                    Duration::from_millis(800),
+                    tokio::net::TcpStream::connect(&addr),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => (true, "本地后端可达".to_string()),
+                    Ok(Err(e)) => (false, format!("连接失败：{e}")),
+                    Err(_) => (false, "连接超时".to_string()),
+                }
+            };
+            ProbeResult { name, addr, ok, message }
+        }));
+    }
+
+    let mut out = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        out.push(task.await.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestProxyResult {
+    pub name: String,
+    pub remote_port: Option<u16>,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestReport {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub session_id: Option<u32>,
+    pub proxies: Vec<TestProxyResult>,
+    pub error: Option<String>,
+}
+
+/// 用独立会话做一次「建链 → 握手 → 注册」，收集远端端口后立即断开
+#[tauri::command]
+pub async fn test_connect(
+    state: State<'_, AppState>,
+    config: ClientConfig,
+) -> Result<TestReport, String> {
+    if state.controller.is_running() {
+        return Err("请先断开当前会话再测试".into());
+    }
+    config.validate().map_err(|e| e.to_string())?;
+
+    let report = linkerd_client::test_connection(config, TEST_CONNECT_TIMEOUT).await;
+    let ok = report.ok();
+    tracing::info!(
+        ok,
+        elapsed_ms = report.elapsed_ms,
+        proxies = report.proxies.len(),
+        "测试连接完成"
+    );
+    Ok(TestReport {
+        ok,
+        elapsed_ms: report.elapsed_ms,
+        session_id: report.session_id,
+        error: report.error,
+        proxies: report
+            .proxies
+            .into_iter()
+            .map(|p| TestProxyResult {
+                name: p.name,
+                ok: p.error.is_none(),
+                remote_port: p.remote_port,
+                error: p.error,
+            })
+            .collect(),
+    })
+}
+
+// ---- 会话 ----
+
 #[tauri::command]
 pub async fn connect(
     state: State<'_, AppState>,
-    path: Option<String>,
+    profile_id: Option<String>,
 ) -> Result<GuiStatus, String> {
-    do_connect(&state, path).await
+    do_connect(&state, profile_id).await
 }
 
 #[tauri::command]
@@ -108,23 +336,23 @@ pub async fn reveal_config_dir(app: AppHandle) -> Result<(), String> {
 
 // ---- 托盘与命令共用的实现 ----
 
-pub async fn do_connect(state: &AppState, path: Option<String>) -> Result<GuiStatus, String> {
+pub async fn do_connect(state: &AppState, profile_id: Option<String>) -> Result<GuiStatus, String> {
     if state.controller.is_running() {
         return Err("会话已在运行".into());
     }
 
-    let target = match path {
-        Some(path) => path,
+    let id = match profile_id {
+        Some(id) => id,
         None => state
             .settings
             .read()
             .await
-            .last_config_path
+            .last_profile
             .clone()
-            .ok_or_else(|| "尚未选择配置文件".to_string())?,
+            .ok_or_else(|| "尚未选择配置档".to_string())?,
     };
-    let cfg = ClientConfig::from_file(&target).map_err(|e| format!("配置文件读取失败：{e}"))?;
-    tracing::info!(path = %target, proxies = cfg.proxies.len(), "加载配置并启动会话");
+    let cfg = state.profiles.load(&id).map_err(|e| format!("配置档读取失败：{e}"))?;
+    tracing::info!(profile = %id, proxies = cfg.proxies.len(), "加载配置档并启动会话");
 
     {
         let mut status = state.status.write().await;
@@ -134,11 +362,12 @@ pub async fn do_connect(state: &AppState, path: Option<String>) -> Result<GuiSta
 
     {
         let mut settings = state.settings.write().await;
-        settings.last_config_path = Some(target);
+        settings.last_profile = Some(id.clone());
         let snapshot = settings.clone();
         drop(settings);
         state.persist_settings(&snapshot);
     }
+    state.profiles.mark_used(&id);
 
     Ok(state.status.read().await.clone())
 }

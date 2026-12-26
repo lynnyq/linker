@@ -145,3 +145,111 @@ impl SessionController {
         self.inner.running.load(Ordering::SeqCst)
     }
 }
+
+/// 单个代理的探测结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyProbe {
+    pub name: String,
+    /// 注册成功时服务端分配的远端端口
+    pub remote_port: Option<u16>,
+    pub error: Option<String>,
+}
+
+/// 「测试连接」结果：建链 → 握手 → 注册全部代理后立即断开
+#[derive(Debug, Clone, Default)]
+pub struct ProbeReport {
+    pub session_id: Option<u32>,
+    pub proxies: Vec<ProxyProbe>,
+    /// 整体失败原因（鉴权失败、超时等）
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+impl ProbeReport {
+    pub fn ok(&self) -> bool {
+        self.error.is_none() && self.proxies.iter().all(|p| p.error.is_none())
+    }
+}
+
+/// 用一次性会话验证配置：返回每个代理的远端端口，任何阶段失败都带原因返回
+///
+/// 鉴权失败时库侧不会再重试，因此这里会立刻返回；其余错误受 `timeout` 约束。
+pub async fn test_connection(config: ClientConfig, timeout: Duration) -> ProbeReport {
+    let started = std::time::Instant::now();
+    let expected = config.proxies.len();
+    let controller = SessionController::new();
+    let mut rx = controller.subscribe();
+
+    if let Err(e) = controller.start(config).await {
+        return ProbeReport {
+            error: Some(e.to_string()),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            ..ProbeReport::default()
+        };
+    }
+
+    let mut report = ProbeReport::default();
+    let finished = tokio::time::timeout(timeout, async {
+        loop {
+            match rx.recv().await {
+                Ok(SessionEvent::Connected { session_id, .. }) => {
+                    report.session_id = Some(session_id);
+                    if expected == 0 {
+                        return;
+                    }
+                }
+                Ok(SessionEvent::ProxyRegistered { name, remote_port, .. }) => {
+                    report.proxies.push(ProxyProbe {
+                        name,
+                        remote_port: Some(remote_port),
+                        error: None,
+                    });
+                    if report.proxies.len() >= expected {
+                        return;
+                    }
+                }
+                Ok(SessionEvent::ProxyFailed { name, error }) => {
+                    report.proxies.push(ProxyProbe { name, remote_port: None, error: Some(error) });
+                    if report.proxies.len() >= expected {
+                        return;
+                    }
+                }
+                // retry_in_ms=None 表示不再重试（鉴权失败），立刻收尾
+                Ok(SessionEvent::Disconnected { reason, retry_in_ms: None }) => {
+                    report.error = Some(reason);
+                    return;
+                }
+                Ok(SessionEvent::Stopped) => {
+                    if report.error.is_none() && report.proxies.len() < expected {
+                        report.error = Some("会话已停止".into());
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    report.error = Some("事件通道已关闭".into());
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+
+    controller.stop().await;
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+
+    if finished.is_err() {
+        report.error = Some(format!(
+            "{}ms 内未完成握手/注册（{}/{} 个代理已就绪）",
+            timeout.as_millis(),
+            report.proxies.len(),
+            expected
+        ));
+    } else if report.error.is_none() {
+        report.error = report.proxies.iter().find(|p| p.error.is_some()).map(|p| {
+            format!("代理 '{}' 注册失败：{}", p.name, p.error.clone().unwrap_or_default())
+        });
+    }
+    report
+}

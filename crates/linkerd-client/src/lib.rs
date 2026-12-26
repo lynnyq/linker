@@ -35,7 +35,9 @@ use linkerd_yamux::{YamuxClientConnection, YamuxStream};
 
 pub mod control;
 
-pub use control::{SessionController, SessionEvent, SessionHooks};
+pub use control::{
+    ProbeReport, ProxyProbe, SessionController, SessionEvent, SessionHooks, test_connection,
+};
 
 /// 会话被主动取消时的统一错误（上层据此判断「正常停止」而非故障）
 fn cancelled_error() -> LinkerError {
@@ -1242,6 +1244,73 @@ mod tests {
 
         assert!(elapsed < Duration::from_secs(1), "stop during connecting took {elapsed:?}");
         assert!(!controller.is_running());
+        server_task.abort();
+    }
+
+    /// T13：正确配置下应回报每个代理的远端端口，并在返回前结束临时会话
+    #[tokio::test]
+    async fn test_connection_reports_remote_ports() {
+        use linkerd_config::client::Common;
+        let (server_port, server_task) = spawn_test_server();
+        let remote_port = free_port();
+        let cfg = ClientConfig {
+            common: Common {
+                server_addr: "127.0.0.1".into(),
+                server_port,
+                token: Some("t".into()),
+                ..Default::default()
+            },
+            transport: Default::default(),
+            proxies: vec![ProxyItem {
+                name: "web".into(),
+                proxy_type: "tcp".into(),
+                local_ip: "127.0.0.1".into(),
+                local_port: free_port(),
+                remote_port: Some(remote_port),
+                custom_domains: vec![],
+                secret_key: None,
+                transport: None,
+            }],
+        };
+
+        let report = test_connection(cfg, Duration::from_secs(10)).await;
+        assert!(report.ok(), "应测试成功，实际: {:?}", report.error);
+        assert!(report.session_id.is_some());
+        assert_eq!(report.proxies.len(), 1);
+        assert_eq!(report.proxies[0].name, "web");
+        assert_eq!(report.proxies[0].remote_port, Some(remote_port));
+        server_task.abort();
+    }
+
+    /// T13：token 错误时应立刻返回鉴权失败，而不是等到超时/无限重连
+    #[tokio::test]
+    async fn test_connection_fails_fast_on_bad_token() {
+        use linkerd_config::client::Common;
+        let (server_port, server_task) = spawn_test_server();
+        let cfg = ClientConfig {
+            common: Common {
+                server_addr: "127.0.0.1".into(),
+                server_port,
+                token: Some("wrong".into()),
+                ..Default::default()
+            },
+            transport: Default::default(),
+            proxies: vec![],
+        };
+
+        let started = std::time::Instant::now();
+        let report = test_connection(cfg, Duration::from_secs(10)).await;
+        let elapsed = started.elapsed();
+
+        assert!(!report.ok());
+        let error = report.error.expect("鉴权失败应带原因");
+        assert!(
+            error.to_lowercase().contains("auth")
+                || error.contains("鉴权")
+                || error.contains("token"),
+            "错误信息应指向鉴权: {error}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "鉴权失败应立即返回，实际耗时 {elapsed:?}");
         server_task.abort();
     }
 }

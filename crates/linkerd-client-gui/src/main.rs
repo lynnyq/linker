@@ -6,6 +6,7 @@
 mod commands;
 mod events;
 mod logging;
+mod profiles;
 mod settings;
 mod state;
 mod tray;
@@ -19,6 +20,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
             commands::frontend_ready,
+            commands::list_profiles,
+            commands::get_profile,
+            commands::save_profile,
+            commands::delete_profile,
+            commands::select_profile,
+            commands::import_profile,
+            commands::export_profile,
+            commands::validate_profile,
+            commands::probe_local_backends,
+            commands::test_connect,
             commands::connect,
             commands::disconnect,
             commands::get_status,

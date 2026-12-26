@@ -12,6 +12,7 @@ use tauri::menu::{CheckMenuItem, MenuItem};
 use tokio::sync::RwLock;
 
 use crate::logging::LogBuffer;
+use crate::profiles::ProfileStore;
 use crate::settings::Settings;
 
 /// 连接阶段（前端只渲染，不推断）
@@ -118,6 +119,7 @@ pub struct AppState {
     pub settings: RwLock<Settings>,
     pub status: RwLock<GuiStatus>,
     pub logs: LogBuffer,
+    pub profiles: ProfileStore,
     pub config_dir: PathBuf,
     pub settings_path: PathBuf,
     /// 关闭窗口行为的同步快照（窗口事件回调里不能 await）
@@ -145,6 +147,7 @@ impl AppState {
             settings: RwLock::new(settings),
             status: RwLock::new(GuiStatus::default()),
             logs,
+            profiles: ProfileStore::new(&config_dir),
             config_dir,
             settings_path,
             close_to_tray,

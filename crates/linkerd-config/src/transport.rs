@@ -3,10 +3,10 @@
 //! 默认 `transport = "tcp"`，UDP 为显式开关；`tcp` 模式下忽略 `[transport.udp]`。
 
 use linkerd_core::{LinkerError, LinkerResult};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// 隧道传输方式
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportMode {
     /// 现有 TCP 隧道（默认）
@@ -26,14 +26,21 @@ impl TransportMode {
 }
 
 /// 根级 `[transport]` 表
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
 pub struct TransportSection {
     #[serde(default)]
     pub udp: UdpOptions,
 }
 
+impl TransportSection {
+    /// 序列化时用它跳过整个 `[transport]` 表，避免生成空键
+    pub fn is_default(&self) -> bool {
+        *self == TransportSection::default()
+    }
+}
+
 /// `[transport.udp]`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct UdpOptions {
     #[serde(default = "default_mtu")]
     pub mtu: u16,
@@ -53,7 +60,7 @@ pub struct UdpOptions {
 }
 
 /// `[transport.udp.fec]`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct FecOptions {
     #[serde(default)]
     pub enabled: bool,
@@ -67,7 +74,7 @@ pub struct FecOptions {
 }
 
 /// `[transport.udp.pacing]`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PacingOptions {
     #[serde(default)]
     pub enabled: bool,

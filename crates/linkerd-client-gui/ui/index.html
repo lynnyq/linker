@@ -16,6 +16,7 @@
         <button class="nav-item" type="button" data-page="logs">日志</button>
         <button class="nav-item" type="button" data-page="settings">设置</button>
       </nav>
+      <button class="nav-item add-profile" id="new-profile" type="button">+ 新建配置</button>
       <div class="sidebar-foot">
         <span class="muted tiny" id="version-label">v—</span>
       </div>
@@ -23,7 +24,8 @@
 
     <main class="main">
       <header class="topbar">
-        <span class="profile" id="profile-name">未选择配置</span>
+        <select class="profile-select" id="profile-select" title="切换配置档"></select>
+        <button class="secondary small" id="edit-profile" type="button">编辑</button>
         <span class="spacer"></span>
         <span class="pill" id="state-pill">未连接</span>
         <button class="theme-toggle" id="theme-toggle" type="button" title="切换主题">☀︎</button>
@@ -54,15 +56,15 @@
 
           <div class="panel">
             <div class="panel-head">
-              <h2>配置文件</h2>
-              <span class="muted tiny">M1 直接使用 CLI 的 client.toml；M2 换成配置档管理</span>
-            </div>
-            <div class="row">
-              <input id="config-path" type="text" spellcheck="false"
-                     placeholder="configs/client.toml.example" />
-              <button class="secondary" id="load-connect" type="button">保存并连接</button>
+              <h2>当前配置</h2>
+              <span class="muted tiny" id="current-summary">未选择配置档</span>
+              <div class="toolbar">
+                <button class="secondary" id="btn-test-connect" type="button">测试连接</button>
+                <button class="secondary" id="btn-edit-current" type="button">编辑</button>
+              </div>
             </div>
             <div class="banner" id="last-error" hidden></div>
+            <div class="test-result" id="test-result" hidden></div>
           </div>
 
           <div class="panel">
@@ -85,7 +87,10 @@
           <div class="panel">
             <div class="panel-head">
               <h2>代理列表</h2>
-              <span class="muted tiny">编辑能力在 M2 补齐</span>
+              <span class="muted tiny">点击「编辑」修改当前配置档的代理</span>
+              <div class="toolbar">
+                <button class="secondary" id="btn-edit-proxies" type="button">编辑代理</button>
+              </div>
             </div>
             <table class="table">
               <thead>
@@ -128,6 +133,25 @@
         <!-- 设置 -->
         <section class="page" id="page-settings">
           <div class="panel">
+            <div class="panel-head"><h2>配置档</h2></div>
+            <table class="table">
+              <thead>
+                <tr><th>名称</th><th>最近使用</th><th></th></tr>
+              </thead>
+              <tbody id="profile-table">
+                <tr class="empty"><td colspan="3">还没有配置档，点击左下角「+ 新建配置」</td></tr>
+              </tbody>
+            </table>
+            <div class="row">
+              <input id="io-path" type="text" spellcheck="false"
+                     placeholder="导入 / 导出的绝对路径，例如 /Users/me/client.toml" />
+              <button class="secondary" id="btn-import" type="button">导入此文件</button>
+              <button class="secondary" id="btn-export" type="button">导出当前配置</button>
+            </div>
+            <div class="banner" id="io-error" hidden></div>
+          </div>
+
+          <div class="panel">
             <div class="panel-head"><h2>外观</h2></div>
             <div class="field">
               <label for="theme-select">主题</label>
@@ -159,6 +183,57 @@
         </section>
       </div>
     </main>
+  </div>
+
+  <!-- 新建向导 -->
+  <div class="modal" id="wizard" hidden>
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2>新建配置</h2>
+        <div class="steps" id="wizard-steps">
+          <span class="step" data-step="1">1 服务器与认证</span>
+          <span class="step" data-step="2">2 代理</span>
+          <span class="step" data-step="3">3 校验与保存</span>
+        </div>
+        <button class="theme-toggle" id="wizard-close" type="button" title="关闭">✕</button>
+      </header>
+      <div class="modal-body" id="wizard-body"></div>
+      <footer class="modal-foot">
+        <span class="modal-hint" id="wizard-hint"></span>
+        <span class="spacer"></span>
+        <button class="secondary" id="wizard-prev" type="button">上一步</button>
+        <button class="primary" id="wizard-next" type="button">下一步</button>
+        <button class="primary" id="wizard-save" type="button" hidden>保存并完成</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- 配置编辑 -->
+  <div class="modal" id="editor" hidden>
+    <div class="modal-card wide">
+      <header class="modal-head">
+        <h2>编辑配置</h2>
+        <span class="muted tiny" id="editor-subtitle"></span>
+        <button class="theme-toggle" id="editor-close" type="button" title="关闭">✕</button>
+      </header>
+      <div class="test-result" id="editor-result" hidden></div>
+      <div class="modal-body split">
+        <nav class="editor-nav" id="editor-nav">
+          <button type="button" data-section="server">服务器与认证</button>
+          <button type="button" data-section="proxies">代理</button>
+          <button type="button" data-section="transport">传输与高级</button>
+        </nav>
+        <div class="editor-form" id="editor-form"></div>
+      </div>
+      <footer class="modal-foot">
+        <span class="modal-hint" id="editor-hint"></span>
+        <span class="spacer"></span>
+        <button class="secondary" id="editor-validate" type="button">校验</button>
+        <button class="secondary" id="editor-test" type="button">测试连接</button>
+        <button class="secondary" id="editor-cancel" type="button">取消</button>
+        <button class="primary" id="editor-save" type="button">保存</button>
+      </footer>
+    </div>
   </div>
 
   <script src="app.js"></script>

@@ -1,7 +1,7 @@
 //! settings.json 读写
 //!
-//! M1 只有 GUI 立即用到的字段（主题、关闭行为、上次配置路径）；
-//! profile 索引在 M2 由 profiles.rs 接管。
+//! 只存 GUI 立即用到的字段（主题、关闭行为、通知、上次配置档 id）；
+//! 配置档索引由 profiles.rs 独立维护。
 
 use std::path::Path;
 
@@ -15,8 +15,8 @@ pub struct Settings {
     pub theme: String,
     pub close_to_tray: bool,
     pub notifications: bool,
-    /// 上次成功连接的配置文件路径（M1 的「当前配置」）
-    pub last_config_path: Option<String>,
+    /// 上次使用的配置档 id（`profiles.json` 里的条目）
+    pub last_profile: Option<String>,
 }
 
 impl Default for Settings {
@@ -25,7 +25,7 @@ impl Default for Settings {
             theme: "system".into(),
             close_to_tray: true,
             notifications: true,
-            last_config_path: None,
+            last_profile: None,
         }
     }
 }
@@ -37,7 +37,7 @@ pub struct SettingsPatch {
     pub theme: Option<String>,
     pub close_to_tray: Option<bool>,
     pub notifications: Option<bool>,
-    pub last_config_path: Option<String>,
+    pub last_profile: Option<String>,
 }
 
 impl Settings {
@@ -75,8 +75,8 @@ impl Settings {
         if let Some(notifications) = patch.notifications {
             self.notifications = notifications;
         }
-        if let Some(path) = patch.last_config_path {
-            self.last_config_path = Some(path);
+        if let Some(id) = patch.last_profile {
+            self.last_profile = Some(id);
         }
     }
 }
