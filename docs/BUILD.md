@@ -494,8 +494,13 @@ bundle/dmg/Linker_0.1.0_aarch64.dmg        # macOS
 bundle/msi/Linker_0.1.0_x64_en-US.msi      # Windows
 bundle/nsis/Linker_0.1.0_x64-setup.exe
 bundle/deb/linker_0.1.0_amd64.deb          # Linux
+bundle/rpm/linker-0.1.0-1.x86_64.rpm
 bundle/appimage/linker_0.1.0_amd64.AppImage
 ```
+
+Linux 上 `bundle.targets: "all"` 默认还会出 pacman 包；CI 里显式指定 `--bundles deb,rpm,appimage`，
+少一个没人用的包。rpm 由 bundler 内置的 rpm crate 直接拼装，**不需要装 `rpmbuild`**，
+也不依赖 rpm 系发行版的环境。
 
 只想快速验证能否编过，用普通 cargo 命令即可：
 

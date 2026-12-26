@@ -1535,8 +1535,10 @@ cargo build --release --bin linkerd-server && \
   在 Finder 里右键（或按住 Control 点击）图标 → 选择「打开」→ 再确认一次「打开」。
   之后即可正常双击启动，也可以在「系统设置 → 隐私与安全性」里点「仍要打开」。
 - **Windows**：运行 `.msi` 或 `-setup.exe`，按向导安装（未签名，SmartScreen 提示时选「更多信息 → 仍要运行」）。
-- **Linux**：`sudo dpkg -i linker_*.deb`，或给 `.AppImage` 加执行位后直接运行。
-  需要 `libwebkit2gtk-4.1` 与 `libayatana-appindicator3`（Debian/Ubuntu：`sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1`）。
+- **Linux**：按发行版选包 —— Debian/Ubuntu 用 `sudo dpkg -i linker_*.deb`（或 `sudo apt install ./linker_*.deb` 自动补依赖）；
+  Fedora/RHEL/openSUSE 用 `sudo rpm -i linker-*.rpm`（或 `sudo dnf install ./linker-*.rpm`）；
+  其他发行版给 `.AppImage` 加执行位后直接运行，无需安装。
+  运行需要 `libwebkit2gtk-4.1` 与 `libayatana-appindicator3`（Debian/Ubuntu：`sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1`）。
 
 首次启动会同时出现**主窗口**和**托盘图标**；关掉窗口默认只是收进托盘，不会断开连接。
 
