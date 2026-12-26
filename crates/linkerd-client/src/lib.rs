@@ -7,6 +7,7 @@
 //!   - XtcpBindReq: XTCP 中继模式
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,12 +15,13 @@ use linkerd_proxy_xtcp::detect_nat_type;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use linkerd_config::ProxyItem;
 use linkerd_config::client::ClientConfig;
 use linkerd_config::transport::TransportMode;
-use linkerd_core::{LinkerError, LinkerResult};
+use linkerd_core::{DashboardState, LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
 use linkerd_protocol::{
@@ -27,9 +29,33 @@ use linkerd_protocol::{
     TcpProxyRequest, UdpProxyRequest, XtcpBindRequest,
 };
 use linkerd_proxy_socks::SharedOpenSender;
-use linkerd_proxy_tcp::relay;
+use linkerd_proxy_tcp::relay_with_stats;
 use linkerd_transport_udp::UdpTransportConfig;
 use linkerd_yamux::{YamuxClientConnection, YamuxStream};
+
+pub mod control;
+
+pub use control::{SessionController, SessionEvent, SessionHooks};
+
+/// 会话被主动取消时的统一错误（上层据此判断「正常停止」而非故障）
+fn cancelled_error() -> LinkerError {
+    LinkerError::Connection("session cancelled".into())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 永远 pending 的等待；`cancel` 为 None（CLI 场景）时用于占位 select 分支
+async fn wait_cancelled(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
 
 /// 简单的 0..=n 抖动
 fn rand_jitter_0_to_n(n: u64) -> u64 {
@@ -77,25 +103,62 @@ pub struct ClientSession {
     ///
     /// listener 在 `run()` 中只启动一次，重连只刷新槽位，不再重复 bind。
     socks_openers: Arc<HashMap<String, SharedOpenSender>>,
+    /// 事件/统计/取消挂载点（CLI 全为 None，零开销）
+    hooks: SessionHooks,
 }
 
 impl ClientSession {
     pub fn new(config: ClientConfig) -> Self {
+        Self::with_hooks(config, SessionHooks::default())
+    }
+
+    /// 带挂载点构造：GUI 用它拿到生命周期事件、流量统计与取消能力
+    pub fn with_hooks(config: ClientConfig, hooks: SessionHooks) -> Self {
         let mut socks_openers = HashMap::new();
         for proxy in &config.proxies {
             if proxy.proxy_type == "socks" {
                 socks_openers.insert(proxy.name.clone(), linkerd_proxy_socks::shared_open_sender());
             }
         }
-        ClientSession { config, socks_openers: Arc::new(socks_openers) }
+        ClientSession { config, socks_openers: Arc::new(socks_openers), hooks }
     }
 
     /// 复用父 session 的 SOCKS 槽位（按 transport 分流时子会话共享同一批 listener）
     fn with_openers(
         config: ClientConfig,
         socks_openers: Arc<HashMap<String, SharedOpenSender>>,
+        hooks: SessionHooks,
     ) -> Self {
-        ClientSession { config, socks_openers }
+        ClientSession { config, socks_openers, hooks }
+    }
+
+    /// 向下游发送生命周期事件；无订阅者时静默丢弃
+    fn emit(&self, event: SessionEvent) {
+        if let Some(tx) = &self.hooks.events {
+            let _ = tx.send(event);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.hooks.cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// 把任意 future 包成「可取消」：取消时返回 None
+    async fn cancellable<F: Future>(&self, fut: F) -> Option<F::Output> {
+        match &self.hooks.cancel {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => None,
+                    out = fut => Some(out),
+                }
+            }
+            None => Some(fut.await),
+        }
+    }
+
+    fn stats(&self) -> Option<DashboardState> {
+        self.hooks.stats.clone()
     }
 
     /// 启动 SOCKS listener（每个 socks proxy 一个，进程内只启动一次）
@@ -114,11 +177,28 @@ impl ClientSession {
                 password: proxy.secret_key.clone(),
             };
             let proxy_name = proxy.name.clone();
+            let cancel = self.hooks.cancel.clone();
             tokio::spawn(async move {
-                if let Err(e) =
-                    linkerd_proxy_socks::start_socks_proxy(socks_cfg, opener, proxy_name).await
-                {
-                    warn!("SOCKS proxy listener exited: {e}");
+                let listener =
+                    linkerd_proxy_socks::start_socks_proxy(socks_cfg, opener, proxy_name.clone());
+                match cancel {
+                    Some(token) => {
+                        tokio::select! {
+                            res = listener => {
+                                if let Err(e) = res {
+                                    warn!("SOCKS proxy listener exited: {e}");
+                                }
+                            }
+                            _ = token.cancelled() => {
+                                info!(proxy = %proxy_name, "SOCKS listener stopped");
+                            }
+                        }
+                    }
+                    None => {
+                        if let Err(e) = listener.await {
+                            warn!("SOCKS proxy listener exited: {e}");
+                        }
+                    }
                 }
             });
             info!(proxy = %proxy.name, bind = %bind_addr, "SOCKS5 proxy listener started");
@@ -151,7 +231,8 @@ impl ClientSession {
             let mut cfg = self.config.clone();
             cfg.common.transport = mode;
             cfg.proxies = proxies;
-            let child = Self::with_openers(cfg, Arc::clone(&self.socks_openers));
+            let child =
+                Self::with_openers(cfg, Arc::clone(&self.socks_openers), self.hooks.clone());
             return child.run_with_backoff().await;
         }
 
@@ -167,8 +248,10 @@ impl ClientSession {
             );
             let done_tx = done_tx.clone();
             let socks_openers = Arc::clone(&self.socks_openers);
+            let hooks = self.hooks.clone();
             tokio::spawn(async move {
-                let res = ClientSession::with_openers(cfg, socks_openers).run_with_backoff().await;
+                let res =
+                    ClientSession::with_openers(cfg, socks_openers, hooks).run_with_backoff().await;
                 let _ = done_tx.send(res).await;
             });
         }
@@ -185,18 +268,42 @@ impl ClientSession {
         const MAX_WAIT_SECS: u64 = 60;
 
         loop {
+            if self.is_cancelled() {
+                self.emit(SessionEvent::Stopped);
+                return Ok(());
+            }
+
             let was_reconnect = attempt > 0;
+            let reason: String;
             match self.connect_and_run().await {
                 Ok(_) => {
+                    if self.is_cancelled() {
+                        self.emit(SessionEvent::Stopped);
+                        return Ok(());
+                    }
                     if was_reconnect {
                         metrics::counter!(linkerd_core::metrics::names::RECONNECT_SUCCESS_TOTAL)
                             .increment(1);
                     }
                     info!("session ended cleanly, reconnecting...");
+                    reason = "session ended".to_string();
                     attempt = 0;
                 }
                 Err(e) => {
+                    if self.is_cancelled() {
+                        self.emit(SessionEvent::Stopped);
+                        return Ok(());
+                    }
+                    // 鉴权失败重试没有意义，直接收尾，让 UI 提示用户改 token
+                    if matches!(e, LinkerError::Auth(_)) {
+                        self.emit(SessionEvent::Disconnected {
+                            reason: e.to_string(),
+                            retry_in_ms: None,
+                        });
+                        return Err(e);
+                    }
                     error!("session error: {e}");
+                    reason = e.to_string();
                 }
             }
 
@@ -206,9 +313,19 @@ impl ClientSession {
             let wait = Duration::from_secs(wait_secs.max(1));
             attempt = attempt.saturating_add(1);
 
+            self.emit(SessionEvent::Disconnected {
+                reason,
+                retry_in_ms: Some(wait.as_millis() as u64),
+            });
+            self.emit(SessionEvent::Reconnecting { attempt, delay_ms: wait.as_millis() as u64 });
+
             metrics::counter!(linkerd_core::metrics::names::RECONNECT_ATTEMPTS_TOTAL).increment(1);
             info!(attempt, wait_secs = wait.as_secs(), "backoff: reconnecting in {wait:?}");
-            sleep(wait).await;
+
+            if self.cancellable(sleep(wait)).await.is_none() {
+                self.emit(SessionEvent::Stopped);
+                return Ok(());
+            }
         }
     }
 
@@ -321,9 +438,23 @@ impl ClientSession {
     }
 
     async fn connect_and_run(&self) -> LinkerResult<()> {
-        let mut yamux = self.build_transport().await?;
+        self.emit(SessionEvent::Connecting { transport: self.config.common.transport });
 
-        let (session_id, mut control) = do_handshake(&mut yamux, &self.config).await?;
+        let mut yamux = match self.cancellable(self.build_transport()).await {
+            Some(res) => res?,
+            None => return Err(cancelled_error()),
+        };
+
+        let (session_id, mut control) =
+            match self.cancellable(do_handshake(&mut yamux, &self.config)).await {
+                Some(res) => res?,
+                None => return Err(cancelled_error()),
+            };
+        self.emit(SessionEvent::Connected {
+            session_id,
+            transport: self.config.common.transport,
+            connected_at_ms: now_ms(),
+        });
 
         // 把本会话的 open_tx 发布给常驻的 SOCKS listener；会话结束由 guard 清空
         let _socks_opener_guard = self.publish_socks_opener(&yamux);
@@ -357,8 +488,14 @@ impl ClientSession {
             // 否则本次会话会永久缺失该 proxy，表现为"隧道端口不再监听"。
             let mut resp = None;
             for attempt in 1..=PROXY_REGISTER_ATTEMPTS {
-                control.send(&msg).await?;
-                let resp_msg: Message = control.recv().await?;
+                match self.cancellable(control.send(&msg)).await {
+                    Some(res) => res?,
+                    None => return Err(cancelled_error()),
+                }
+                let resp_msg: Message = match self.cancellable(control.recv()).await {
+                    Some(res) => res?,
+                    None => return Err(cancelled_error()),
+                };
                 match resp_msg.payload {
                     Some(Payload::NewProxyResp(r)) if r.success => {
                         resp = Some(r);
@@ -375,7 +512,10 @@ impl ClientSession {
                     }
                 }
                 if attempt < PROXY_REGISTER_ATTEMPTS {
-                    sleep(Duration::from_millis(PROXY_REGISTER_RETRY_MS)).await;
+                    let wait = sleep(Duration::from_millis(PROXY_REGISTER_RETRY_MS));
+                    if self.cancellable(wait).await.is_none() {
+                        return Err(cancelled_error());
+                    }
                 }
             }
             let Some(resp) = resp else { continue };
@@ -385,8 +525,22 @@ impl ClientSession {
                     remote_port = resp.remote_port,
                     "proxy registered"
                 );
+                // 统计桶必须先建好，后续 relay 的 add_relay_bytes 才有落点
+                let remote_port = u16::try_from(resp.remote_port).unwrap_or(0);
+                if let Some(stats) = &self.hooks.stats {
+                    stats.register_proxy(&proxy.name, &proxy.proxy_type, 0, remote_port).await;
+                }
+                self.emit(SessionEvent::ProxyRegistered {
+                    name: proxy.name.clone(),
+                    proxy_type: proxy.proxy_type.clone(),
+                    remote_port,
+                });
             } else {
                 warn!(proxy = %proxy.name, error = %resp.error, "proxy register gave up");
+                self.emit(SessionEvent::ProxyFailed {
+                    name: proxy.name.clone(),
+                    error: resp.error.clone(),
+                });
                 continue;
             }
 
@@ -436,7 +590,15 @@ impl ClientSession {
 
         info!(session_id, "all proxies registered; entering main loop");
 
-        run_main_loop(yamux, control, session_id, Arc::new(registry)).await
+        run_main_loop(
+            yamux,
+            control,
+            session_id,
+            Arc::new(registry),
+            self.stats(),
+            self.hooks.cancel.clone(),
+        )
+        .await
     }
 }
 
@@ -491,6 +653,8 @@ async fn run_main_loop(
     mut control: FramedStream<YamuxStream>,
     session_id: u32,
     registry: Arc<ProxyRegistry>,
+    stats: Option<DashboardState>,
+    cancel: Option<CancellationToken>,
 ) -> LinkerResult<()> {
     let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel::<()>(1);
 
@@ -508,6 +672,11 @@ async fn run_main_loop(
 
     loop {
         tokio::select! {
+            _ = wait_cancelled(cancel.as_ref()) => {
+                info!("main loop cancelled, closing session");
+                break;
+            }
+
             _ = heartbeat_rx.recv() => {
                 let hb = Message {
                     session_id,
@@ -531,8 +700,10 @@ async fn run_main_loop(
                 match stream {
                     Ok(stream) => {
                         let registry = Arc::clone(&registry);
+                        let stats = stats.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_inbound_proxy_stream(stream, registry).await {
+                            if let Err(e) = handle_inbound_proxy_stream(stream, registry, stats).await
+                            {
                                 warn!("inbound proxy handler error: {e}");
                             }
                         });
@@ -557,6 +728,7 @@ async fn run_main_loop(
 async fn handle_inbound_proxy_stream(
     stream: YamuxStream,
     registry: Arc<ProxyRegistry>,
+    stats: Option<DashboardState>,
 ) -> LinkerResult<()> {
     let mut framed = FramedStream::new(stream);
     let msg: Message = framed.recv().await?;
@@ -597,7 +769,7 @@ async fn handle_inbound_proxy_stream(
 
     if is_udp {
         // UDP 路径: bind UdpSocket → length-prefixed datagram ↔ 本地 UDP backend
-        match handle_udp_inbound(framed.into_inner(), local_addr).await {
+        match handle_udp_inbound(framed.into_inner(), local_addr, stats, &proxy_name).await {
             Ok(_) => {}
             Err(e) => warn!(proxy = %proxy_name, "udp relay error: {e}"),
         }
@@ -615,7 +787,8 @@ async fn handle_inbound_proxy_stream(
     let _ = local.set_nodelay(true);
 
     let yamux_stream = framed.into_inner();
-    let _ = relay(yamux_stream, local).await?;
+    // a = 隧道流（公网侧），b = 本地后端：a→b 记入站，故 inbound_is_a = true
+    let _ = relay_with_stats(yamux_stream, local, stats, &proxy_name, true).await?;
     Ok(())
 }
 
@@ -627,6 +800,8 @@ async fn handle_inbound_proxy_stream(
 async fn handle_udp_inbound(
     mut yamux_stream: linkerd_yamux::YamuxStream,
     local_addr_str: String,
+    stats: Option<DashboardState>,
+    proxy_name: &str,
 ) -> LinkerResult<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -637,9 +812,17 @@ async fn handle_udp_inbound(
     socket.connect(local_addr).await?;
 
     let mut buf = vec![0u8; 65535];
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    // 累积增量，每秒刷一次进流量统计（与 TCP 路径的实时上报对齐）
+    let mut pending_in = 0u64;
+    let mut pending_out = 0u64;
 
     loop {
         tokio::select! {
+            _ = ticker.tick() => {
+                flush_udp_traffic(stats.as_ref(), proxy_name, &mut pending_in, &mut pending_out)
+                    .await;
+            }
             // yamux → 本地 UDP backend
             read_res = async {
                 let mut len_buf = [0u8; 4];
@@ -651,6 +834,7 @@ async fn handle_udp_inbound(
             } => {
                 match read_res {
                     Ok(payload) => {
+                        pending_in += payload.len() as u64;
                         if socket.send(&payload).await.is_err() {
                             warn!("udp client: send to backend failed");
                         }
@@ -669,6 +853,7 @@ async fn handle_udp_inbound(
             recv_res = socket.recv(&mut buf) => {
                 match recv_res {
                     Ok(n) => {
+                        pending_out += n as u64;
                         let len = (n as u32).to_be_bytes();
                         if yamux_stream.write_all(&len).await.is_err()
                             || yamux_stream.write_all(&buf[..n]).await.is_err()
@@ -687,7 +872,25 @@ async fn handle_udp_inbound(
         }
     }
 
+    flush_udp_traffic(stats.as_ref(), proxy_name, &mut pending_in, &mut pending_out).await;
     Ok(())
+}
+
+/// 把 UDP 累积字节写入流量统计（入站 = 隧道 → 本地后端）
+async fn flush_udp_traffic(
+    stats: Option<&DashboardState>,
+    proxy_name: &str,
+    pending_in: &mut u64,
+    pending_out: &mut u64,
+) {
+    if *pending_in == 0 && *pending_out == 0 {
+        return;
+    }
+    if let Some(d) = stats {
+        d.add_relay_bytes(proxy_name, *pending_in, *pending_out).await;
+    }
+    *pending_in = 0;
+    *pending_out = 0;
 }
 
 // ============================================================
@@ -848,6 +1051,7 @@ mod tests {
     use super::*;
     use linkerd_protocol::HandshakeRequest;
     use linkerd_yamux::{YamuxClientConnection, YamuxServerConnection};
+    use tokio::sync::broadcast;
 
     #[tokio::test]
     async fn test_full_handshake_and_heartbeat() {
@@ -892,5 +1096,152 @@ mod tests {
 
         let _ = yamux_client.close().await;
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    /// 取一个当前空闲的本地端口（bind 后立刻释放）
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// 假服务端：每个连接交给真实的 `linkerd_server::handle_session`
+    fn spawn_test_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let yamux = YamuxServerConnection::new(stream);
+                    let _ =
+                        linkerd_server::handle_session(yamux, Some("t"), None, None, None, None)
+                            .await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    /// 等某个生命周期事件出现（最多 10s）
+    async fn wait_event<F>(rx: &mut broadcast::Receiver<SessionEvent>, mut pred: F) -> SessionEvent
+    where
+        F: FnMut(&SessionEvent) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) if pred(&ev) => return ev,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("timeout waiting for session event")
+    }
+
+    fn socks_config(server_port: u16, socks_port: u16) -> ClientConfig {
+        use linkerd_config::client::Common;
+        ClientConfig {
+            common: Common {
+                server_addr: "127.0.0.1".into(),
+                server_port,
+                token: Some("t".into()),
+                ..Default::default()
+            },
+            transport: Default::default(),
+            proxies: vec![ProxyItem {
+                name: "socks1".into(),
+                proxy_type: "socks".into(),
+                local_ip: "127.0.0.1".into(),
+                local_port: socks_port,
+                remote_port: None,
+                custom_domains: vec![],
+                secret_key: None,
+                transport: None,
+            }],
+        }
+    }
+
+    /// T4：连上后 stop，SOCKS 监听端口必须在 3s 内重新可 bind
+    #[tokio::test]
+    async fn test_stop_releases_socks_port() {
+        let socks_port = free_port();
+        let (server_port, server_task) = spawn_test_server();
+
+        let controller = SessionController::new();
+        let mut rx = controller.subscribe();
+        controller.start(socks_config(server_port, socks_port)).await.unwrap();
+
+        let ev = wait_event(&mut rx, |e| matches!(e, SessionEvent::Connected { .. })).await;
+        assert!(matches!(ev, SessionEvent::Connected { .. }));
+
+        // 连上后 SOCKS listener 应已在监听
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", socks_port)).await.is_ok(),
+            "socks listener should be bound after connect"
+        );
+
+        controller.stop().await;
+        assert!(!controller.is_running());
+
+        // 3s 内端口必须释放
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if std::net::TcpListener::bind(("127.0.0.1", socks_port)).is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "socks port {socks_port} still occupied 3s after stop"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        server_task.abort();
+    }
+
+    /// T4：握手阶段（服务端不回应）stop 必须立即返回，不进入 3s 超时分支
+    #[tokio::test]
+    async fn test_stop_during_connecting_returns_immediately() {
+        // 只 accept 不回应：客户端会停在等握手响应
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let mut held = Vec::new();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                held.push(stream);
+            }
+        });
+
+        use linkerd_config::client::Common;
+        let cfg = ClientConfig {
+            common: Common {
+                server_addr: "127.0.0.1".into(),
+                server_port,
+                token: Some("t".into()),
+                ..Default::default()
+            },
+            transport: Default::default(),
+            proxies: vec![],
+        };
+
+        let controller = SessionController::new();
+        let mut rx = controller.subscribe();
+        controller.start(cfg).await.unwrap();
+        wait_event(&mut rx, |e| matches!(e, SessionEvent::Connecting { .. })).await;
+
+        let started = std::time::Instant::now();
+        controller.stop().await;
+        let elapsed = started.elapsed();
+
+        assert!(elapsed < Duration::from_secs(1), "stop during connecting took {elapsed:?}");
+        assert!(!controller.is_running());
+        server_task.abort();
     }
 }

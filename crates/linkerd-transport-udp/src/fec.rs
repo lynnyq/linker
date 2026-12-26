@@ -31,8 +31,8 @@ impl Gf {
         let mut exp = [0u8; 512];
         let mut log = [0u8; 256];
         let mut x: u16 = 1;
-        for i in 0..255 {
-            exp[i] = x as u8;
+        for (i, slot) in exp.iter_mut().enumerate().take(255) {
+            *slot = x as u8;
             log[x as usize] = i as u8;
             x <<= 1;
             if x & 0x100 != 0 {
@@ -177,8 +177,8 @@ impl FecCodec {
             let pivot = (col..m).find(|r| mat[*r][col] != 0)?;
             mat.swap(col, pivot);
             let inv = GF.inv(mat[col][col]);
-            for j in col..m + shard_len {
-                mat[col][j] = GF.mul(inv, mat[col][j]);
+            for v in &mut mat[col][col..] {
+                *v = GF.mul(inv, *v);
             }
             for r in 0..m {
                 if r == col || mat[r][col] == 0 {

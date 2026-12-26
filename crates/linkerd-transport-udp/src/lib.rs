@@ -401,8 +401,7 @@ mod tests {
 
     #[test]
     fn test_invalid_mtu() {
-        let mut cfg = UdpTransportConfig::default();
-        cfg.mtu = 100;
+        let cfg = UdpTransportConfig { mtu: 100, ..Default::default() };
         assert!(cfg.validate().is_err());
     }
 
@@ -416,8 +415,7 @@ mod tests {
 
     #[test]
     fn test_invalid_window() {
-        let mut cfg = UdpTransportConfig::default();
-        cfg.window = 1024;
+        let cfg = UdpTransportConfig { window: 1024, ..Default::default() };
         assert!(cfg.validate().is_err());
     }
 }

@@ -151,8 +151,9 @@ impl SessionController {
 - `ClientSession` 持有 `hooks.stats: Option<DashboardState>`
 - 代理注册成功后调用 `stats.register_proxy(name, proxy_type, 0, remote_port)`，保证后续 `add_relay_bytes` 有对应桶
 - 所有 relay 调用点从 `relay(a, b)` 换成 `relay_with_stats(a, b, stats.clone(), proxy_name, inbound_is_a)`：
-  - TCP / HTTP / SOCKS / XTCP 中继：`inbound_is_a = false`
-  - STCP visitor：`inbound_is_a = true`
+  - 客户端侧语义固定：`a` 恒为隧道流（公网侧），`b` 恒为本地后端，**入站方向是 `a → b`，故 `inbound_is_a = true`**
+  - TCP / STCP visitor / XTCP 中继三处一致，均为 `true`
+  - SOCKS 走 `linkerd-proxy-socks` 内部自建的中继，尚未接入 `relay_with_stats`，因此 SOCKS 流量暂不计入 `DashboardState`（后续在 socks crate 侧补齐）
 - 不改 `linkerd-proxy-tcp` 的接口，服务端逻辑零影响
 
 ### 4.4 日志

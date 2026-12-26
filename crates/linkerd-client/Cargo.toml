@@ -20,6 +20,7 @@ linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 linkerd-proxy-xtcp = { path = "../linkerd-proxy-xtcp" }
 linkerd-proxy-socks = { path = "../linkerd-proxy-socks" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
