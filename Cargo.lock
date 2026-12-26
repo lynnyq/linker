@@ -704,6 +704,7 @@ dependencies = [
  "rand",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "yamux",
 ]
@@ -1698,6 +1699,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

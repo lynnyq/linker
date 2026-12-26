@@ -15,6 +15,7 @@ members = [
     "crates/linkerd-proxy-xtcp",
     "crates/linkerd-proxy-socks",
     "crates/linkerd-dashboard",
+    "crates/linkerd-client-gui",
 ]
 
 [workspace.package]

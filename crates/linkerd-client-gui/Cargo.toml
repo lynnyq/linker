@@ -1,0 +1,28 @@
+[package]
+name = "linkerd-client-gui"
+description = "Linker desktop client (GUI + tray)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "linkerd-client-gui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+linkerd-client = { path = "../linkerd-client" }
+linkerd-config = { path = "../linkerd-config" }
+linkerd-core = { path = "../linkerd-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

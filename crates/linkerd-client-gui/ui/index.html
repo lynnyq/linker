@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Linker</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">Linker</div>
+      <nav>
+        <button class="nav-item active" type="button" data-page="overview">概览</button>
+        <button class="nav-item" type="button" data-page="proxies">代理</button>
+        <button class="nav-item" type="button" data-page="logs">日志</button>
+        <button class="nav-item" type="button" data-page="settings">设置</button>
+      </nav>
+      <div class="sidebar-foot">
+        <span class="muted tiny" id="version-label">v—</span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <span class="profile" id="profile-name">未选择配置</span>
+        <span class="spacer"></span>
+        <span class="pill" id="state-pill">未连接</span>
+        <button class="theme-toggle" id="theme-toggle" type="button" title="切换主题">☀︎</button>
+        <button class="primary" id="toggle-conn" type="button">连接</button>
+      </header>
+
+      <div class="content">
+        <!-- 概览 -->
+        <section class="page active" id="page-overview">
+          <div class="kpis">
+            <div class="card">
+              <span class="card-label">状态</span>
+              <strong class="card-value" id="kpi-state">未连接</strong>
+            </div>
+            <div class="card">
+              <span class="card-label">代理</span>
+              <strong class="card-value" id="kpi-proxies">0 / 0</strong>
+            </div>
+            <div class="card">
+              <span class="card-label">累计入站</span>
+              <strong class="card-value" id="kpi-in">0 B</strong>
+            </div>
+            <div class="card">
+              <span class="card-label">累计出站</span>
+              <strong class="card-value" id="kpi-out">0 B</strong>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>配置文件</h2>
+              <span class="muted tiny">M1 直接使用 CLI 的 client.toml；M2 换成配置档管理</span>
+            </div>
+            <div class="row">
+              <input id="config-path" type="text" spellcheck="false"
+                     placeholder="configs/client.toml.example" />
+              <button class="secondary" id="load-connect" type="button">保存并连接</button>
+            </div>
+            <div class="banner" id="last-error" hidden></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h2>代理</h2></div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>名称</th><th>类型</th><th>本地 → 远端</th><th>状态</th><th>累计</th>
+                </tr>
+              </thead>
+              <tbody id="overview-proxies">
+                <tr class="empty"><td colspan="5">尚无代理</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 代理 -->
+        <section class="page" id="page-proxies">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>代理列表</h2>
+              <span class="muted tiny">编辑能力在 M2 补齐</span>
+            </div>
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>名称</th><th>类型</th><th>本地地址</th><th>远端端口</th>
+                  <th>注册状态</th><th>入站</th><th>出站</th>
+                </tr>
+              </thead>
+              <tbody id="proxies-table">
+                <tr class="empty"><td colspan="7">尚无代理</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 日志 -->
+        <section class="page" id="page-logs">
+          <div class="panel grow">
+            <div class="panel-head">
+              <h2>日志</h2>
+              <div class="toolbar">
+                <select id="log-level">
+                  <option value="all">全部级别</option>
+                  <option value="error">error</option>
+                  <option value="warn">warn</option>
+                  <option value="info" selected>info</option>
+                  <option value="debug">debug</option>
+                  <option value="trace">trace</option>
+                </select>
+                <input id="log-search" type="text" placeholder="搜索关键字" spellcheck="false" />
+                <label class="check"><input type="checkbox" id="log-autoscroll" checked />自动滚动</label>
+                <button class="secondary" id="log-clear" type="button">清空</button>
+                <button class="secondary" id="log-copy" type="button">复制</button>
+              </div>
+            </div>
+            <div class="log-list" id="log-list"></div>
+          </div>
+        </section>
+
+        <!-- 设置 -->
+        <section class="page" id="page-settings">
+          <div class="panel">
+            <div class="panel-head"><h2>外观</h2></div>
+            <div class="field">
+              <label for="theme-select">主题</label>
+              <select id="theme-select">
+                <option value="system">跟随系统</option>
+                <option value="dark">深色</option>
+                <option value="light">浅色</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h2>行为</h2></div>
+            <div class="field">
+              <label for="close-to-tray">关闭窗口时收进托盘</label>
+              <input type="checkbox" id="close-to-tray" />
+            </div>
+            <div class="field">
+              <label>配置目录</label>
+              <button class="secondary" id="open-dir" type="button">打开配置目录…</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h2>关于</h2></div>
+            <div class="field"><label>版本</label><span class="muted" id="about-version">—</span></div>
+            <div class="field"><label>配置路径</label><span class="muted mono" id="about-dir">—</span></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
