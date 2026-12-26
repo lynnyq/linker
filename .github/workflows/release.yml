@@ -34,6 +34,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # linkerd-protocol 的 build.rs 需要 protoc（本地开发用的 29.3）
+      - name: 安装 protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "29.3"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
       # WebKitGTK 4.1 + 托盘依赖（Ubuntu 22.04 才有 4.1，别用 20.04）
       # rpm 由 bundler 内置的 rpm crate 直接生成，不需要装 rpmbuild
       - name: 安装 Linux 系统依赖
