@@ -159,6 +159,35 @@ impl SessionController {
 
 - GUI **不调用** `linkerd_core::init_logging()`（内部用 `.init()`，与自定义 subscriber 冲突）
 - GUI 自行组装 `tracing_subscriber`：`fmt::layer()`（终端）+ 自定义 `RingBufferLayer`（写内存环形缓冲 + 可选落盘）
+- 落盘单文件上限 5 MB，超出轮转为 `app.log.1`（只保留 1 份），避免长期运行撑满磁盘
+
+### 4.5 GUI ↔ 前端 IPC 契约
+
+**命令（前端 `invoke`）**
+
+| 命令 | 作用 |
+|---|---|
+| `get_bootstrap()` | 一次拿全：settings、profile 列表、当前 profile、连接状态、日志尾部 |
+| `list_profiles` / `switch_profile(id)` | 配置档管理 |
+| `create_profile(draft)` / `update_profile(id, draft)` / `delete_profile(id)` / `duplicate_profile(id)` | 增删改 |
+| `import_profile(path)` / `export_profile(id, path)` | 导入导出 |
+| `validate_profile(draft)` | 字段级错误回显（不落盘） |
+| `probe_local_backends(proxies)` | 本地后端端口可达性探测 |
+| `test_connect(draft)` | 临时会话握手 + 注册，返回各代理 `remote_port` 与耗时 |
+| `connect()` / `disconnect()` / `get_status()` | 会话控制 |
+| `get_logs(since_seq, filter)` / `clear_logs()` / `export_logs(path)` | 日志 |
+| `get_traffic()` | 首屏回填趋势（此后靠事件推送） |
+| `update_settings(patch)` / `check_update()` / `install_update()` | 设置与更新 |
+| `reveal_config_dir()` | 在文件管理器中打开配置目录 |
+
+**事件（后端 `app.emit`）**
+
+| 事件 | 载荷 |
+|---|---|
+| `session://event` | 原样转发 `SessionEvent` |
+| `session://state` | 后端状态机派生的 UI 状态（前端只渲染，不自行推断） |
+| `traffic://sample` | `{ ts, in_rate, out_rate, total_in, total_out }`，每秒一次，前端保留 120 个点 |
+| `log://line` | `{ seq, ts, level, target, message }` |
 
 ---
 
@@ -252,7 +281,7 @@ Idle ──start()──► Connecting ──Connected──► Connected ──
 - 深色：背景 `#0f1220`、面板 `#1a1f36`、描边 `#2a3350`、主色 `#6c8cff`、正文 `#e0e6ed`
 - 浅色：背景 `#f5f7fb`、面板 `#ffffff`、描边 `#d7dfee`、主色 `#4f6ef7`、正文 `#1c2333`；绿/琥珀/紫等语义色整体压深一档保证白底对比度
 - 默认 `system`（监听 `prefers-color-scheme`），手动选择后覆盖并持久化到 `settings.json`
-- 切换即时生效，不重建窗口；首帧渲染前由 Rust 注入主题，避免闪白
+- 切换即时生效，不重建窗口；窗口以 `visible: false` 创建，前端按注入的 `data-theme` 完成首帧后再 `show()`，避免闪白
 
 ### 7.3 托盘
 
