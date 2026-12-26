@@ -1,0 +1,42 @@
+# nfpm 配置：一次产出 deb 与 rpm（server 端）
+# 用法（在仓库根目录执行，路径均相对于当前工作目录）：
+#   nfpm package -f packaging/nfpm.yaml -p deb -t dist
+#   nfpm package -f packaging/nfpm.yaml -p rpm -t dist
+name: linkerd-server
+arch: amd64
+platform: linux
+# 由 CI 用 sed 替换成实际版本号
+version: __VERSION__
+section: net
+priority: optional
+maintainer: Linker contributors <noreply@github.com>
+vendor: Linker
+homepage: https://github.com/lynnyq/linker
+license: MIT OR Apache-2.0
+description: |
+  Linker server（frps 替代品）：内网穿透的服务端。
+  安装后编辑 /etc/linkerd/server.toml，再 systemctl enable --now linkerd-server。
+contents:
+  - src: dist/bin/linkerd-server
+    dst: /usr/bin/linkerd-server
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/linkerd-server.service
+    dst: /lib/systemd/system/linkerd-server.service
+    file_info:
+      mode: 0644
+  - src: configs/server.toml.example
+    dst: /etc/linkerd/server.toml.example
+    file_info:
+      mode: 0644
+scripts:
+  postinstall: packaging/nfpm/postinstall.sh
+  preremove: packaging/nfpm/preremove.sh
+overrides:
+  deb:
+    depends:
+      - libc6
+  rpm:
+    # 显式声明，避免 rpm 自己算依赖时漏掉 glibc
+    depends:
+      - glibc

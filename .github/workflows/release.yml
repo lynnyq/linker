@@ -150,6 +150,62 @@ jobs:
           Remove-Item -Recurse -Force "dist/$out"
           Get-ChildItem dist
 
+      # ---- server 端原生包：deb / rpm / dmg / exe ----
+
+      - name: 打包 .deb / .rpm
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/bin
+          cp "target/${{ matrix.target }}/release/linkerd-server" dist/bin/
+          curl -sSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          sed "s/__VERSION__/${version}/" packaging/nfpm.yaml > packaging/nfpm.resolved.yaml
+          nfpm package -f packaging/nfpm.resolved.yaml -p deb -t dist
+          nfpm package -f packaging/nfpm.resolved.yaml -p rpm -t dist
+          rm -f packaging/nfpm.resolved.yaml
+          ls -l dist
+
+      - name: 打包 .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          case "${{ matrix.target }}" in
+            aarch64-*) arch="aarch64" ;;
+            x86_64-*)  arch="x86_64" ;;
+          esac
+          stage="dist/dmg-stage"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/linkerd-server" "$stage/"
+          cp configs/server.toml.example "$stage/"
+          hdiutil create -volname "Linker Server ${version}" -srcfolder "$stage" \
+            -ov -format UDZO "dist/linkerd-server_${version}_${arch}.dmg"
+          rm -rf "$stage"
+          ls -l dist
+
+      - name: 打包 .exe 安装器
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Test-Path $makensis)) { throw "makensis 未找到" }
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $makensis /V2 `
+            "-DVERSION=$version" `
+            "-DBINPATH=$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release" `
+            "-DCONFIGPATH=$env:GITHUB_WORKSPACE\configs" `
+            "-DOUTDIR=$env:GITHUB_WORKSPACE\dist" `
+            "packaging\windows\linkerd-server.nsi"
+          Get-ChildItem dist
+
       # 与 GUI 的 job 共用同一个 Release：已存在就往里加文件，不存在则建草稿
       - name: 上传到 Release
         uses: softprops/action-gh-release@v2

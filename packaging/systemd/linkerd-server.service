@@ -1,0 +1,37 @@
+[Unit]
+Description=Linker Server (frps replacement)
+Documentation=https://github.com/lynnyq/linker
+After=network-online.target
+Wants=network-online.target
+# 没有配置文件就不启动，避免 enable 后刷失败日志
+ConditionPathExists=/etc/linkerd/server.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/linkerd-server -c /etc/linkerd/server.toml
+Restart=on-failure
+RestartSec=5s
+
+# 没有 .env 也能正常启动
+EnvironmentFile=-/etc/linkerd/.env
+
+# 每个 client 会占多条连接
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# 安全加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/linkerd /var/log/linkerd
+
+# 安装时由 postinstall 创建的专用用户
+User=linkerd
+Group=linkerd
+
+[Install]
+WantedBy=multi-user.target
