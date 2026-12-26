@@ -17,11 +17,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Apple Silicon
-          - platform: macos-14
+          # Apple Silicon（macos-14 镜像已不被支持，用 latest；Intel 包靠 --target 交叉出）
+          - platform: macos-latest
             args: --target aarch64-apple-darwin
           # Intel Mac
-          - platform: macos-14
+          - platform: macos-latest
             args: --target x86_64-apple-darwin
           - platform: ubuntu-22.04
             # deb / rpm / AppImage 三件套；pacman 不在此列（Arch 用户用 AppImage 即可）
