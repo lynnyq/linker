@@ -32,6 +32,68 @@
 
 ---
 
+## 数据流向
+
+### 1. 控制面：建链 → 注册 → 保活 → 重连
+
+默认所有代理共用**一条长连接**：client 主动连 server，在这条连接上完成握手与代理注册，之后靠心跳维持。
+（若某个代理单独指定了 `transport`，client 会为该代理额外建立一条会话，各自独立握手与心跳。）
+
+```
+ client                                                    server
+   │                                                         │
+   │ ① 连接 :7000（TCP / 可靠 UDP，可选 TLS）                   │
+   ├────────────────────────────────────────────────────────▶│
+   │ ② 打开第一条 yamux 流（控制流）                            │
+   ├────────────────────────────────────────────────────────▶│
+   │ ③ HandshakeRequest(version / token / client_id)         │
+   ├────────────────────────────────────────────────────────▶│ 校验 token（可选 mTLS）
+   │◀────────────────────────────────────────────────────────┤ ④ HandshakeResponse(session_id)
+   │                                                         │
+   │ ⑤ NewProxyRequest × N（每个代理一条）                      │
+   ├────────────────────────────────────────────────────────▶│ 绑定 remote_port / 注册 vhost
+   │◀────────────────────────────────────────────────────────┤ ⑥ NewProxyResponse(实际端口)
+   │                                                         │ / 注册 STCP · XTCP owner
+   │ ⑦ Heartbeat 每 30s                                       │
+   ├────────────────────────────────────────────────────────▶│ 90s 无控制消息 → 回收会话
+   │◀────────────────────────────────────────────────────────┤ HeartbeatAck
+   │                                                         │
+   │ ⑧ 断开 → 1s/2s/4s/8s/16s/30s 退避 + 抖动 → 回到 ①
+   │   （鉴权失败不重连，直接退出）                                │
+```
+
+### 2. 数据面：六种代理的数据流向
+
+```
+① TCP   外部用户 ─TCP─▶ server:remote_port ─新流+TcpProxyRequest─▶ client ─TCP─▶ 后端
+② UDP   外部用户 ─UDP─▶ server:remote_port ─新流+UdpProxyRequest─▶ client ─UDP─▶ 后端
+        （server 按来源地址建会话表；隧道内 4 字节大端长度前缀封帧）
+③ HTTP  外部用户 ─HTTP─▶ server ingress(默认 8080) ─peek Host+路由表─▶ client ─TCP─▶ 本地 Web
+        （所有 HTTP 代理共享同一个 ingress 端口）
+④ STCP  visitor 应用 ─▶ visitor client ─StcpReq(name+secret)─▶ server ─StcpReq─▶ owner client ─▶ 后端
+        （server 只做中继，两端都不暴露公网端口）
+⑤ XTCP  visitor client ⇄ 打洞协商（server 交换两端 NAT 地址）⇄ owner client
+        成功 = 两端 UDP 直连；失败 = 回退 STCP 中继（不双开）
+⑥ SOCKS  本地应用 ─SOCKS5─▶ client:1080 ─新流+SocksRequest─▶ server ─出站策略校验─▶ 公网目标
+        （唯一方向相反的代理：client 主动开流，server 作为出口）
+```
+
+### 3. 承载层：同一套代理跑在 TCP 或 UDP 上
+
+```
+ 代理层   tcp / udp / http / stcp / xtcp / socks
+             │  全部复用同一条隧道，按流多路复用
+ 隧道层   yamux（每条逻辑连接 = 一条 stream，并发上限 4096）
+             │
+ 承载层   transport = "tcp"                transport = "udp"
+          TCP（可选 TLS / mTLS）            可靠 UDP（选择性重传 + FEC + pacing）
+                                           握手失败 → 自动回退 TCP
+```
+
+> 代理类型、TLS、yamux 行为都与承载层无关；切换 `transport` 只改变 client ↔ server 之间的链路。
+
+---
+
 ## 快速上手
 
 ### 前置要求

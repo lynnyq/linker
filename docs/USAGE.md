@@ -76,15 +76,48 @@ cargo build --release
 
 ### 最简拓扑
 
+**数据面**（真正跑业务流量的路径）：
+
 ```
- 内网主机 (client)        公网服务器 (server)          外部用户
-┌─────────────┐         ┌──────────────┐          ┌─────────┐
-│ linkerd-    │ ──────► │ linkerd-     │ ◄───────  │ ssh 客户端│
-│ client      │ yamux   │ server       │ TCP       │ curl     │
-└─────────────┘ ──────► └──────────────┘ ────────  └─────────┘
-     127.0.0.1:22            *:7000
-  (本地 SSH)    ◄─── 转发 ◄──    *:6022 (暴露端口)
+ 外部用户                 server                        client                 内网服务
+    │                       │                              │                      │
+    │ ① TCP :6022           │                              │                      │
+    ├──────────────────────▶│                              │                      │
+    │                       │ ② 开新 yamux 流（每个连接一条）   │                      │
+    │                       │    + TcpProxyRequest(ssh)     │                      │
+    │                       ├─────────────────────────────▶│                      │
+    │                       │                              │ ③ TCP 127.0.0.1:22   │
+    │                       │                              ├─────────────────────▶│
+    │                       │                              │                      │
+    │ ④ 双向 relay：外部 ⇄ server ⇄ 同一条 yamux 流 ⇄ client ⇄ 本地服务
+    │◀═════════════════════▶│◀════════════════════════════▶│◀════════════════════▶│
+    │                       │                              │                      │
+    连接关闭 → 该 yamux 流关闭，控制流不受影响，继续等下一个外部连接
 ```
+
+**控制面**（client 启动时建立、全程常驻的那条连接）：
+
+```
+ client                                              server
+   │                                                  │
+   │ ① 连接 :7000（TCP / 可靠 UDP，可选 TLS）             │
+   ├─────────────────────────────────────────────────▶│
+   │ ② 打开第一条 yamux 流（控制流）                      │
+   ├─────────────────────────────────────────────────▶│
+   │ ③ HandshakeRequest(token, client_id)             │
+   ├─────────────────────────────────────────────────▶│
+   │◀─────────────────────────────────────────────────┤ ④ HandshakeResponse(session_id)
+   │ ⑤ NewProxyRequest(name="ssh", remote_port=6022)  │
+   ├─────────────────────────────────────────────────▶│ 绑定 6022 / 注册 vhost
+   │◀─────────────────────────────────────────────────┤ ⑥ NewProxyResponse(6022)
+   │                                                  │
+   │ ⑦ Heartbeat ⇄ HeartbeatAck（每 30s；90s 无 ack 断开）
+   │ ⑧ 断线 → 指数退避 → 重新握手 + 重新注册所有代理
+```
+
+一句话：**控制面常驻一条连接，数据面按连接临时开流**。六种代理的差别只在"谁来发起数据流、流两端的 a 和 b 是什么"，详见各协议章节的数据流向图。
+
+> 例外：若某个代理单独指定 `transport = "udp"`（双会话），client 会额外建一条会话，两条会话各自有独立控制面与心跳。
 
 ### 三步跑通
 
@@ -387,8 +420,27 @@ secret_key = "camera-secret-key"
 client 内置**指数退避 + 抖动**自动重连：
 
 ```
-1s  → 2s  → 4s  → 8s  → 16s → 32s → 60s（上限）
-     +[0, base/2] 随机抖动避免惊群
+1s  → 2s  → 4s  → 8s  → 16s → 30s（上限）
+     + [0, base/2] 随机抖动，避免惊群
+```
+
+完整重连流程：
+
+```
+会话中断（TCP 断开 / 心跳 90s 无 ack / UDP 传输失败）
+        │
+        ▼
+按退避时间等待（1s→2s→4s…上限 30s，含随机抖动）
+        │
+        ▼
+重新连接 :7000（transport = "udp" 时先尝试 UDP 握手）
+        │
+   ┌────┴──────────────────┐
+ 成功                     失败 / 超时（UDP 5000ms）
+   │                      │
+   ▼                      ▼
+握手 + 重新注册所有代理      退避翻倍后再试
+（拿到新的 remote_port）     鉴权失败（token 错）→ 不重连，直接退出
 ```
 
 session 正常结束会重置计数器。
@@ -408,7 +460,33 @@ session 正常结束会重置计数器。
                  (server 端独立端口)      (client 端转发)
 ```
 
-每个 TCP 代理在 server 上占用**一个独立监听端口**。
+逐步数据流向：
+
+```
+ 外部用户               server:remote_port             client                 本地服务
+    │                         │                          │                       │
+    │ ① TCP 建连               │                          │                       │
+    ├────────────────────────▶│                          │                       │
+    │                         │ ② 开新 yamux 流           │                       │
+    │                         │    + TcpProxyRequest     │                       │
+    │                         │      (target_proxy_name) │                       │
+    │                         ├─────────────────────────▶│                       │
+    │                         │                          │ ③ 查本地 registry      │
+    │                         │                          │    → local_ip:port     │
+    │                         │                          │ ④ TCP connect 后端     │
+    │                         │                          ├──────────────────────▶│
+    │                         │                          │                       │
+    │ ⑤ 一条流 = 一个连接，纯字节 relay（无额外协议头）                                  │
+    │◀═══════════════════════▶│◀════════════════════════▶│◀═════════════════════▶│
+    │                         │                          │                       │
+    任一端正常 EOF → 半关闭并转发反方向剩余数据；任一端出错 → 立即取消另一方向；流关闭后控制流继续
+```
+
+每个 TCP 代理在 server 上占用**一个独立监听端口**，每个外部连接对应一条独立的 yamux 流：
+
+- 单代理并发连接上限 1024（`proxy/tcp.rs` 信号量），超出直接丢弃并打日志
+- 单条隧道并发流上限 4096（yamux `set_max_num_streams`）
+- 流量统计按 `(session_id, proxy)` 归属，不会在多个客户端之间串账
 
 ### 配置示例
 
@@ -492,6 +570,28 @@ remote_port = 63790
 外部 ──HTTP──► server:8080 ──peek Host──► 路由表 ──yamux──► client ──► 本地 Web
                   (共享 ingress)         (按域名匹配)
 ```
+
+逐步数据流向：
+
+```
+ 外部用户               server ingress (默认 8080)          client              本地 Web
+    │                          │                            │                     │
+    │ ① HTTP 请求               │                            │                     │
+    ├─────────────────────────▶│                            │                     │
+    │                          │ ② peek 前 8 KiB（10s 超时）  │                     │
+    │                          │    解析 Host 头（转小写）     │                     │
+    │                          │ ③ 查路由表 custom_domains    │                     │
+    │                          │    未命中 → 直接回 404        │                     │
+    │                          │ ④ 开新流 + TcpProxyRequest   │                     │
+    │                          ├───────────────────────────▶│                     │
+    │                          │                            │ ⑤ TCP connect 本地   │
+    │                          │                            ├────────────────────▶│
+    │                          │                            │                     │
+    │ ⑥ 裸 TCP relay：HTTP 报文原样透传（peek 不消费数据，请求头继续转发）               │
+    │◀════════════════════════▶│◀═══════════════════════════▶│◀═══════════════════▶│
+```
+
+> ingress 只做 Host 路由，不解析 HTTP 语义、不加 `X-Forwarded-For`；需要这些能力请在本地 Web 前面再接一层反向代理。
 
 ### 前置条件
 
@@ -619,7 +719,27 @@ remote_port = 27015
                  (server 维护会话表)       (client 转发)
 ```
 
+逐步数据流向：
+
+```
+ 外部用户            server:remote_port              client              本地 UDP 服务
+    │                      │                           │                       │
+    │ ① UDP datagram        │                           │                       │
+    ├─────────────────────▶│                           │                       │
+    │                      │ ② 查会话表 (源地址 → 流)     │                       │
+    │                      │    没有 → 开新流 + UdpReq    │                       │
+    │                      ├──────────────────────────▶│                       │
+    │                      │ ③ 4B 大端长度前缀 + payload  │                       │
+    │                      ├──────────────────────────▶│ ④ 解帧 → sendto 后端   │
+    │                      │                           ├──────────────────────▶│
+    │                      │                           │ ⑤ 后端回包 recvfrom     │
+    │◀═════════════════════│◀══════════════════════════│◀──────────────────────│
+    │                      │ ⑥ 空闲 60s 或超 1024 并发会话 → 回收该来源的流          │
+```
+
 server 用 `client_addr → yamux_stream` 映射维护会话，超时自动回收。client 端 UDP 包通过 **4 字节大端长度前缀** 封装在 yamux stream 上传输。
+
+同一个来源地址始终复用同一条流（顺序与语义保持），**不同来源地址各自独占一条流**，互不干扰；会话表有并发上限与空闲 GC，避免伪造源地址放大。
 
 ### 注意事项
 
@@ -643,20 +763,29 @@ server 用 `client_addr → yamux_stream` 映射维护会话，超时自动回�
 ### 工作原理
 
 ```
-Owner client                    Server                    Visitor client
-  (被访问方)                     (中继)                      (访问方)
-   │                              │                            │
-   │ register STCP with secret    │                            │
-   │─────────────────────────────►│                            │
-   │                              │                            │
-   │                              │    visitor 带 secret_key   │
-   │                              │◄───────────────────────────│
-   │                              │                            │
-   │◄──── yamux outbound ─────────┴──────── yamux outbound ───►│
-   │                              │                            │
-   │◄───────────── relay ─────────────────────────────────────►│
-   │                              │                            │
+数据流向（每一跳）：
+
+  visitor 应用
+      │ ① 连接 visitor client 的本地监听端口 :15432
+      ▼
+  visitor client
+      │ ② 开新流 + StcpReq(name, secret_key)
+      ▼
+  server ── ③ 按 name:secret_key 找 owner；未命中 → StcpResp(fail)，链路结束
+      │ ④ 开新流 + StcpReq(name)（不再携带 secret）
+      ▼
+  owner client ── ⑤ 连本地后端 :5432，回 StcpResp(ok)
+      │
+      ▼
+  owner 后端 ⇄ owner client ⇄ server relay ⇄ visitor client ⇄ visitor 应用
+                              └────── ⑥ 双向 relay ──────┘
 ```
+
+数据路径：`visitor 应用 → visitor client → yamux → server relay → yamux → owner client → 本地后端`
+
+- server 只按 `name:secret_key` 找到 owner 会话，然后为**这一条连接**单独开一条 owner 流
+- owner 收到 `StcpReq` 后先连本地后端，回 `StcpResp(ok)` 才开始转发；10s 内无回执则向 visitor 返回失败
+- 两端都不在公网开端口，唯一入口是 server 的 yamux 主端口
 
 ### Owner 端配置（被访问方）
 
@@ -727,14 +856,13 @@ registry key 是 `name:secret_key`：同名 + 同 secret 的 owner 重新注册�
 ### 工作原理
 
 ```
-Owner NAT ──────────────── P2P UDP 打洞 ──────────────── Visitor NAT
-   │                                                           │
-   │◄───── Server 协调 NAT 信息交换 ─────►                      │
-   │                                                           │
-   │                 （P2P 失败时回退）                           │
-   │◄───── yamux relay (STCP 兜底) ───►                       │
-   ▼                                                           ▼
- Owner local service                                     Visitor local client
+首选：P2P UDP 直连
+  owner client  ⇄  （server 只协调交换两端 NAT 地址）  ⇄  visitor client
+        │
+        │ 打洞失败 / 超时
+        ▼
+兜底：STCP 中继
+  owner 后端 ⇄ owner client ⇄ server relay ⇄ visitor client ⇄ visitor 应用
 ```
 
 ### P2P 流程（当前实现）
@@ -744,6 +872,32 @@ Owner NAT ──────────────── P2P UDP 打洞 ──
 3. Server 交换两边的 external_addr，再发一次 `XtcpP2pReq`（带 target_addr）
 4. 两端继续在同一个 socket 上打洞；visitor 作为可靠 UDP 流的**发起方**，owner 作为**接受方**，握手成功即进入 P2P 数据面
 5. Visitor 用 `XtcpP2pResult` 回报结果：成功则 server 关闭协调流；失败才回退 STCP relay（**不会**并行双开数据面）
+
+连接建立决策流程：
+
+```
+visitor 本地连接到达
+        │
+        ▼
+visitor client ── XtcpBindReq ──▶ server（按 name + secret 找 owner）
+        │
+        ▼
+两端各自在同一个 UDP socket 上 STUN（XtcpP2pReq / XtcpP2pResp）
+        │
+        ▼
+server 交换两端 external_addr，再下发带 target_addr 的 XtcpP2pReq
+        │
+        ▼
+双向打洞 + 可靠 UDP 流握手（visitor 发起 / owner 接受）
+        │
+   ┌────┴─────────────────┐
+ 成功                     失败 / 超时
+   │                      │
+   ▼                      ▼
+XtcpP2pResult(成功)      回退 STCP relay（server 中继）
+两端 UDP 直连数据面       XtcpP2pResult(失败)
+server 关闭协调流        走 yamux relay：功能不降级，延迟更高
+```
 
 > 关键点：STUN 与打洞必须复用同一个 socket。另开 socket 探测到的映射端口与打洞端口不同，交换出去的公网地址无效。
 
@@ -844,17 +998,21 @@ const DEFAULT_STUN_SERVERS: &[&str] = &[
 ### 工作原理
 
 ```
-本地应用 (curl/浏览器)                      linker-server          公网目标
-    │                                           │                    │
-    │──── SOCKS5 CONNECT google.com:443 ───────▶│                    │
-    │   (Client 侧 SOCKS5 listener 解析)         │                    │
-    │                                           │                    │
-    │──── yamux outbound + SocksRequest ───────▶│                    │
-    │                                           │───── TCP connect ──▶│
-    │                                           │                    │
-    │◀──── SocksResponse(success) ─────────────│◀── 连接建立 ───────│
-    │                                           │                    │
-    │◀──────────────── relay 双向转发 ─────────▶│◀──────────────────▶│
+本地应用 (curl/浏览器)        client:1080 SOCKS5 listener          linker-server            公网目标
+      │                                │                                │                    │
+      │ ① SOCKS5 CONNECT google.com:443│                                │                    │
+      ├───────────────────────────────▶│                                │                    │
+      │                                │ ② 解析目标 + 认证                │                    │
+      │                                │    开新 yamux 流 + SocksRequest │                    │
+      │                                ├───────────────────────────────▶│                    │
+      │                                │                                │ ③ 校验 socks 归属    │
+      │                                │                                │    与出站策略        │
+      │                                │                                │ ④ TCP connect       │
+      │                                │                                ├───────────────────▶│
+      │                                │◀─ ⑤ SocksResponse(success) ────│                    │
+      │◀─ ⑥ SOCKS5 应答 success ────────│                                │                    │
+      │                                │                                │                    │
+      │◀════════════ ⑦ 双向 relay：应用 ⇄ client ⇄ yamux ⇄ server ⇄ 目标 ═══════════════════▶│
 ```
 
 **和其他代理的关键区别**：
@@ -865,6 +1023,27 @@ const DEFAULT_STUN_SERVERS: &[&str] = &[
 | Server 端口 | Server bind 端口等待外部请求 | Server **不 bind 端口**，只被动 accept_stream() |
 | Client 监听 | Client 监听本地后端（被连接） | Client 监听 SOCKS5 端口（接收应用请求） |
 | 方向 | 公网 → Server → Client → 内网 | **Client 本地应用 → Client → Server → 公网** |
+
+server 收到 `SocksRequest` 后的校验与建连顺序：
+
+```
+SocksRequest(proxy_name, target_addr)
+        │
+        ▼
+① 本会话是否注册过该 socks proxy
+   └─ 否 → 直接丢弃请求（防止跨会话借用出口）
+        │
+        ▼
+② 出站策略：目标地址是否命中 loopback / 私网 / 链路本地 / 组播
+   ├─ 命中且不在 socks_allowed_cidrs → 拒绝，计 linkerd_socks_egress_denied_total
+   └─ 命中白名单 / 公网地址 → 放行
+        │
+        ▼
+③ TCP connect 目标（10s 超时）
+        │
+        ▼
+④ 回 SocksResponse(success) → 双向 relay（SocksResponse 之后的字节全部原样透传）
+```
 
 ### 配置示例
 
@@ -1154,6 +1333,18 @@ client ↔ server 这一段隧道支持两种底层传输，**默认仍是 TCP�
 > 代理类型（tcp / udp / http / stcp / xtcp / socks）与 TLS、yamux 全部不变，
 > 切换只影响 client↔server 之间的承载方式。
 
+分层关系（承载层可替换，上层无感知）：
+
+```
+ 代理层    tcp / udp / http / stcp / xtcp / socks（各自逻辑互不影响）
+              │
+ 隧道层    yamux 多路复用（控制流 + 按需数据流，并发上限 4096）
+              │
+ 承载层    transport = "tcp"                  transport = "udp"
+           TCP（可选 TLS / mTLS）             可靠 UDP（重传 / FEC / pacing）
+                                              握手失败 → 自动回退 TCP
+```
+
 ### 何时该用 UDP
 
 | 链路特征 | 建议 |
@@ -1205,6 +1396,26 @@ fallback_to_tcp = true      # UDP 握手失败自动回退 TCP（默认 true）
 
 [transport.udp.fec]
 enabled = true
+```
+
+UDP 握手与回退流程（client 视角）：
+
+```
+启动 / 重连（transport = "udp"）
+        │
+        ▼
+向 udp_port（默认 = server_port）发可靠 UDP 握手
+        │
+   ┌────┴──────────────────────────────┐
+ 成功                                  失败 / 5000ms 超时 / 被阻断
+   │                                   │
+   ▼                                   ▼
+yamux 跑在可靠 UDP 上               fallback_to_tcp = true → 改连 TCP :server_port
+（日志 using udp transport）         （行为与默认完全一致）
+   │                                   │
+   ▼                                   ▼
+数据面：控制流 + 各代理数据流         日志出现 udp transport failed, falling back to tcp
+全部复用这一条 UDP 隧道              同时 linkerd_transport_fallback_total +1（client 进程内）
 ```
 
 ### 切换步骤
@@ -1565,6 +1776,21 @@ cargo build --release --bin linkerd-server && \
 ---
 
 ## 17. 协议类型对比
+
+六种代理的数据流向一览：
+
+```
+                               入口                                出口
+内网穿透（公网 → 内网）
+  TCP     server:remote_port  ──yamux──▶  client  ──TCP──▶  本地后端
+  UDP     server:remote_port  ──yamux──▶  client  ──UDP──▶  本地后端
+  HTTP    server:8080（Host）  ──yamux──▶  client  ──TCP──▶  本地 Web
+  STCP    visitor:local_port  ──yamux──▶  server relay ──yamux──▶  owner ──▶ 本地后端
+  XTCP    visitor:local_port  ──P2P（失败走 relay）──▶  owner  ──▶ 本地后端
+
+出站代理（内网 → 公网）
+  SOCKS   本地应用  ──SOCKS5──▶  client:1080  ──yamux──▶  server  ──▶ 公网目标
+```
 
 | 维度 | TCP | UDP | HTTP | STCP | XTCP | **SOCKS5** |
 |---|---|---|---|---|---|---|
