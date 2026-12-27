@@ -1,0 +1,40 @@
+[Unit]
+Description=Linker Client (frpc replacement)
+Documentation=https://github.com/lynnyq/linker
+After=network-online.target
+Wants=network-online.target
+# 没有配置文件就不启动，避免 enable 后刷失败日志
+ConditionPathExists=/etc/linkerd/client.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/linkerd-client -c /etc/linkerd/client.toml
+Restart=on-failure
+RestartSec=5s
+
+# 可选 .env：client 侧的 STCP_KEY / XTCP_KEY 等放这里
+EnvironmentFile=-/etc/linkerd/.env
+
+# 断线重连期间会保留旧连接的 socket
+LimitNOFILE=65536
+
+# 安全加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/linkerd /var/log/linkerd
+
+# 本地监听端口是用户自己配的（socks / stcp、xtcp visitor / http），
+# 可能落在 <1024，给它绑定特权端口的权限而不必整体用 root 跑
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# 安装时由 postinstall 创建的专用用户
+User=linkerd
+Group=linkerd
+
+[Install]
+WantedBy=multi-user.target

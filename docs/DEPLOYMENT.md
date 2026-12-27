@@ -154,7 +154,16 @@ journalctl -u linkerd-server --since "1 hour ago"
 
 ### 2.5 linkerd-client.service
 
-Client 端类似：
+用 deb / rpm 的 CLI 包（`linker-cli`）安装时，这个单元已经随包放好
+（`/lib/systemd/system/linkerd-client.service`，二进制在 `/usr/bin/linkerd-client`），只要：
+
+```bash
+sudo cp /etc/linkerd/client.toml.example /etc/linkerd/client.toml
+sudo vi /etc/linkerd/client.toml            # 改 server_addr / server_port / token 与代理
+sudo systemctl enable --now linkerd-client
+```
+
+下面是手动部署（二进制放在 `/usr/local/bin`）时的等价写法：
 
 ```ini
 # /etc/systemd/system/linkerd-client.service
@@ -780,8 +789,11 @@ systemctl status linkerd-server
 journalctl -u linkerd-server --since "2 min ago"
 ```
 
-> 也可直接用 deb / rpm / dmg / exe 安装包；它们把二进制装到 `/usr/bin/linkerd-server`，
-> 并自带指向该路径的 systemd unit。
+> 也可直接用 deb / rpm / dmg / exe 安装包；服务器包（`linkerd-server_*.deb` / `linkerd-server-*.rpm`）
+> 把二进制装到 `/usr/bin/linkerd-server`，并自带指向该路径的 systemd unit。
+> CLI 包（`linker-cli_*.deb` / `linker-cli-*.rpm`）同时装 server 与 client 两个二进制，
+> 带客户端单元 `linkerd-client.service`（不带服务端单元），
+> 与服务器包互斥（二者都写 `/usr/bin/linkerd-server`），按需选一种。
 
 ### 8.2 关于零中断
 

@@ -1,0 +1,53 @@
+# nfpm 配置：命令行工具集（linkerd-server + linkerd-client）的 deb / rpm
+# 用法（在仓库根目录执行，路径均相对于当前工作目录）：
+#   nfpm package -f packaging/nfpm-cli.yaml -p deb -t dist
+#   nfpm package -f packaging/nfpm-cli.yaml -p rpm -t dist
+#
+# 与 packaging/nfpm.yaml（linkerd-server 服务器包）的区别：
+# - 同时安装两个二进制，只带客户端单元 linkerd-client.service，不带服务端单元
+# - 与服务器包互斥：两者都写入 /usr/bin/linkerd-server，不能同时安装
+name: linker-cli
+arch: amd64
+platform: linux
+# 由 CI 用 sed 替换成实际版本号
+version: __VERSION__
+section: net
+priority: optional
+maintainer: Linker contributors <noreply@github.com>
+vendor: Linker
+homepage: https://github.com/lynnyq/linker
+license: MIT OR Apache-2.0
+description: |
+  Linker 命令行工具集：linkerd-server（服务端）与 linkerd-client（客户端）。
+  安装后编辑 /etc/linkerd/client.toml，再 systemctl enable --now linkerd-client。
+  与服务器安装包 linkerd-server 互斥，二者只能选其一。
+contents:
+  - src: dist/cli-bin/linkerd-server
+    dst: /usr/bin/linkerd-server
+    file_info:
+      mode: 0755
+  - src: dist/cli-bin/linkerd-client
+    dst: /usr/bin/linkerd-client
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/linkerd-client.service
+    dst: /lib/systemd/system/linkerd-client.service
+    file_info:
+      mode: 0644
+  - src: configs/client.toml.example
+    dst: /etc/linkerd/client.toml.example
+    file_info:
+      mode: 0644
+conflicts:
+  - linkerd-server
+scripts:
+  postinstall: packaging/nfpm/postinstall-cli.sh
+  preremove: packaging/nfpm/preremove-cli.sh
+overrides:
+  deb:
+    depends:
+      - libc6
+  rpm:
+    # 显式声明，避免 rpm 自己算依赖时漏掉 glibc
+    depends:
+      - glibc

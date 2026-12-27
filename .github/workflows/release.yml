@@ -92,7 +92,7 @@ jobs:
             - macOS：未签名 / 未公证，首次打开请右键「打开」
             - Linux：提供 deb / rpm / AppImage 三种包，按发行版选用
             - Windows：按向导安装
-            - CLI：`linker-cli_<ver>_<target>.tar.gz` / `.zip` 内含 linkerd-server 与 linkerd-client
+            - CLI：`linker-cli_<ver>_<target>.tar.gz` / `.zip` 内含 linkerd-server 与 linkerd-client；Linux 另提供 `linker-cli_<ver>_amd64.deb` 与 `linker-cli-<ver>-1.x86_64.rpm`（含 `linkerd-client.service`，与服务器包互斥）
             - 已安装旧版本的客户端会在启动后自动检查更新
           releaseDraft: true
           prerelease: false
@@ -163,6 +163,29 @@ jobs:
           Remove-Item -Recurse -Force "dist/$out"
           Get-ChildItem dist
 
+      # ---- CLI 端原生包：deb / rpm（同时装 server 与 client，不带 systemd unit）----
+
+      - name: 打包 linker-cli 的 .deb / .rpm
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/cli-bin
+          cp "target/${{ matrix.target }}/release/linkerd-server" dist/cli-bin/
+          cp "target/${{ matrix.target }}/release/linkerd-client" dist/cli-bin/
+          if ! command -v nfpm >/dev/null 2>&1; then
+            curl -sSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz" \
+              | sudo tar -xz -C /usr/local/bin nfpm
+          fi
+          sed "s/__VERSION__/${version}/" packaging/nfpm-cli.yaml > packaging/nfpm-cli.resolved.yaml
+          nfpm package -f packaging/nfpm-cli.resolved.yaml -p deb -t dist
+          nfpm package -f packaging/nfpm-cli.resolved.yaml -p rpm -t dist
+          rm -f packaging/nfpm-cli.resolved.yaml
+          # 上传用的是 dist/*，留下子目录会让 Release 上传失败
+          rm -rf dist/cli-bin
+          ls -l dist
+
       # ---- server 端原生包：deb / rpm / dmg / exe ----
 
       - name: 打包 .deb / .rpm
@@ -179,6 +202,8 @@ jobs:
           nfpm package -f packaging/nfpm.resolved.yaml -p deb -t dist
           nfpm package -f packaging/nfpm.resolved.yaml -p rpm -t dist
           rm -f packaging/nfpm.resolved.yaml
+          # 上传用的是 dist/*，留下子目录会让 Release 上传失败
+          rm -rf dist/bin
           ls -l dist
 
       - name: 打包 .dmg
