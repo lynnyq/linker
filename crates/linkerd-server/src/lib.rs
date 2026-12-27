@@ -151,7 +151,9 @@ impl Server {
                         }
                     };
                     info!("new udp session from {peer}");
-                    spawn_session(udp_session_yamux(stream, tls_acceptor.clone(), peer).await, opts.clone());
+                    let mut udp_opts = opts.clone();
+                    udp_opts.transport = TransportMode::Udp;
+                    spawn_session(udp_session_yamux(stream, tls_acceptor.clone(), peer).await, udp_opts);
                 }
                 accept_res = listener.accept() => {
                     let (stream, peer) = match accept_res {

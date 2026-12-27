@@ -295,7 +295,19 @@ fn on_menu(app: &AppHandle, id: &str) {
             });
         }
         "open_dir" => commands::open_config_dir(app),
-        "quit" => app.exit(0),
+        "quit" => {
+            let app = app.clone();
+            // 退出前先停掉会话：UDP 传输要靠 FIN 让服务端立刻回收，否则对端
+            // 只能等空闲超时，在线客户端计数会残留一段时间
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                if state.controller.is_running() {
+                    let _ = commands::do_disconnect(&state).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                }
+                app.exit(0);
+            });
+        }
         _ => {}
     }
 }

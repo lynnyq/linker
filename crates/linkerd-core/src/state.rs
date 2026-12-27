@@ -58,8 +58,10 @@ impl DashboardState {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         };
-        self.clients.write().await.insert(session_id, info);
-        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        // 同一 session 重复登记不能重复计数（否则注销时只减一次，计数会越积越多）
+        if self.clients.write().await.insert(session_id, info).is_none() {
+            self.active_connections.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub async fn unregister_client(&self, session_id: u32) {
@@ -130,6 +132,16 @@ mod tests {
         let d = DashboardState::new();
         d.register_client(1, "c1").await;
         d.unregister_client(1).await;
+        d.unregister_client(1).await;
+        assert_eq!(d.active_connections.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn register_client_twice_counts_once() {
+        let d = DashboardState::new();
+        d.register_client(1, "c1").await;
+        d.register_client(1, "c1").await;
+        assert_eq!(d.active_connections.load(Ordering::Relaxed), 1);
         d.unregister_client(1).await;
         assert_eq!(d.active_connections.load(Ordering::Relaxed), 0);
     }

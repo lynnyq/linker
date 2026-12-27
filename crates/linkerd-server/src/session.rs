@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use linkerd_config::server::{DEFAULT_HTTP_INGRESS_PORT, ServerConfig};
+use linkerd_config::transport::TransportMode;
 use linkerd_core::net::EgressPolicy;
 use linkerd_core::{DashboardState, LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
@@ -44,6 +46,8 @@ pub struct SessionOptions {
     pub udp_session_idle: Duration,
     /// 服务端实际支持的能力（proxy 类型 + transport），握手时回给 client
     pub capabilities: Vec<String>,
+    /// 本会话实际使用的传输层（由 accept 路径决定，用于识别同客户端重连）
+    pub transport: TransportMode,
 }
 
 impl Default for SessionOptions {
@@ -60,6 +64,7 @@ impl Default for SessionOptions {
             udp_session_limit: 1024,
             udp_session_idle: Duration::from_secs(60),
             capabilities: default_capabilities(),
+            transport: TransportMode::Tcp,
         }
     }
 }
@@ -87,6 +92,8 @@ impl SessionOptions {
             udp_session_limit: config.common.effective_udp_session_limit(),
             udp_session_idle: config.common.effective_udp_session_idle(),
             capabilities: default_capabilities(),
+            // 实际传输层由 `Server::run` 按 accept 路径覆盖
+            transport: TransportMode::Tcp,
         })
     }
 }
@@ -104,6 +111,10 @@ pub(crate) struct SessionCtx {
     pub socks_policy: Option<EgressPolicy>,
     pub udp_session_limit: usize,
     pub udp_session_idle: Duration,
+    /// 本会话实际使用的传输层
+    pub transport: TransportMode,
+    /// 本会话的取消信号：被同一客户端的新连接顶替时由服务端主动触发
+    pub cancel: CancellationToken,
     /// 本会话注册过的 socks proxy 名（用于校验 SocksReq 来源）
     pub socks_proxies: Arc<Mutex<HashSet<String>>>,
     pub open_tx: OpenSender,
@@ -159,6 +170,10 @@ pub async fn handle_session(
             .set(d.active_connections.load(std::sync::atomic::Ordering::Relaxed) as f64);
     }
 
+    // 登记本会话的取消信号：同一客户端重连时，新会话注册同名 proxy 会触发它
+    let cancel = CancellationToken::new();
+    opts.shared.lock().expect("shared state poisoned").add_session(session_id, cancel.clone());
+
     let ctx = SessionCtx {
         session_id,
         client_id: hs_req.client_id.clone(),
@@ -170,6 +185,8 @@ pub async fn handle_session(
         socks_policy: opts.socks_policy.clone(),
         udp_session_limit: opts.udp_session_limit,
         udp_session_idle: opts.udp_session_idle,
+        transport: opts.transport,
+        cancel,
         socks_proxies: Arc::new(Mutex::new(HashSet::new())),
         open_tx: yamux.open_tx(),
     };
@@ -199,6 +216,12 @@ async fn main_loop(
 
     loop {
         tokio::select! {
+            _ = ctx.cancel.cancelled() => {
+                // 同一客户端的新连接已接手 proxy：本会话是断线残留，立刻回收
+                info!(session_id = ctx.session_id, client_id = %ctx.client_id,
+                    "session superseded by a newer connection, closing");
+                return Some("superseded");
+            }
             _ = tokio::time::sleep_until(idle_deadline) => {
                 warn!(session_id = ctx.session_id, timeout = ?idle_timeout,
                     "session idle timeout, closing (no heartbeat / control message)");
@@ -399,6 +422,24 @@ async fn register_proxy(ctx: &SessionCtx, req: &NewProxyRequest) -> LinkerResult
             )));
         }
     };
+
+    // 同一 client 的旧会话（重连残留）注册过同名同角色 proxy → 立刻回收它，
+    // 避免客户端重启后「在线客户端 / proxy」统计里一直累加幽灵会话
+    let superseded = ctx.shared.lock().expect("shared state poisoned").claim_proxy(
+        ctx.session_id,
+        &ctx.client_id,
+        ctx.transport,
+        &req.proxy_name,
+        role,
+    );
+    if let Some(old_session) = superseded
+        && let Some(token) =
+            ctx.shared.lock().expect("shared state poisoned").session_cancel(old_session)
+    {
+        warn!(session_id = ctx.session_id, old_session, client_id = %ctx.client_id,
+            proxy = %req.proxy_name, "reaping stale session of the same client");
+        token.cancel();
+    }
 
     if let Some(d) = &ctx.dashboard {
         d.register_proxy(ctx.session_id, &req.proxy_name, &ptype, port).await;

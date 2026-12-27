@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
 use linkerd_protocol::{
-    HandshakeRequest, HandshakeResponse, Message, NewProxyRequest, NewProxyResponse,
+    HandshakeRequest, HandshakeResponse, Heartbeat, Message, NewProxyRequest, NewProxyResponse,
     StcpProxyRequest, XtcpBindRequest, XtcpP2pResponse,
 };
 use linkerd_proxy_tcp::relay_with_stats;
@@ -415,6 +415,60 @@ async fn port_cannot_be_stolen_by_another_client() {
     let retake = register(&mut a2, "web", "tcp", cfg, 3).await;
     assert!(retake.success, "same client reconnect should take over: {}", retake.error);
     assert_eq!(retake.remote_port, port);
+}
+
+/// 同一 client_id 重连：旧会话（断线残留）必须被立即回收，不能一直挂在统计里
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_client_reconnect_reaps_stale_session() {
+    let addr = spawn_server().await;
+    let mut old = connect(addr, "reconnect-client").await;
+    assert!(register(&mut old, "web", "tcp", HashMap::new(), 1).await.success);
+
+    let mut new = connect(addr, "reconnect-client").await;
+    assert!(register(&mut new, "web", "tcp", HashMap::new(), 2).await.success);
+
+    // 旧会话被判定为重连残留：服务端主动关闭它的控制流
+    let closed = timeout(Duration::from_secs(5), async {
+        loop {
+            match old.ctrl.recv::<Message>().await {
+                Ok(_) => continue,
+                Err(_) => return true,
+            }
+        }
+    })
+    .await;
+    assert_eq!(closed, Ok(true), "旧会话必须被新连接顶替并回收");
+
+    // 新会话不受影响
+    new.ctrl
+        .send(&Message {
+            session_id: new.session_id,
+            payload: Some(Payload::Heartbeat(Heartbeat { timestamp: 1 })),
+        })
+        .await
+        .unwrap();
+    let ack: Message = timeout(Duration::from_secs(5), new.ctrl.recv()).await.unwrap().unwrap();
+    assert!(matches!(ack.payload, Some(Payload::HeartbeatAck(_))), "新会话必须仍然可用");
+}
+
+/// 不同 client_id 注册同名 proxy 不能互相顶替（跨客户端不能误杀）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn different_clients_do_not_reap_each_other() {
+    let addr = spawn_server().await;
+    let mut a = connect(addr, "client-x").await;
+    let mut b = connect(addr, "client-y").await;
+    assert!(register(&mut a, "web", "tcp", HashMap::new(), 1).await.success);
+    assert!(register(&mut b, "web", "tcp", HashMap::new(), 2).await.success);
+
+    a.ctrl
+        .send(&Message {
+            session_id: a.session_id,
+            payload: Some(Payload::Heartbeat(Heartbeat { timestamp: 1 })),
+        })
+        .await
+        .unwrap();
+    let ack: Message = timeout(Duration::from_secs(5), a.ctrl.recv()).await.unwrap().unwrap();
+    assert!(matches!(ack.payload, Some(Payload::HeartbeatAck(_))), "其它客户端的会话不能被误杀");
 }
 
 // 让 mpsc 导入不报 unused（部分测试分支使用）

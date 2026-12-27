@@ -202,10 +202,37 @@ async fn main() -> anyhow::Result<()> {
                 tracing::error!("session ended: {e}");
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_signal() => {
             info!("shutting down");
         }
     }
 
+    // UDP 传输层要靠 FIN 才能让对端立刻回收会话；进程直接退会让对端只能等
+    // 空闲超时（默认 60s），表现为「客户端已退出但在线客户端计数还挂在那」。
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
     Ok(())
+}
+
+/// 等待 Ctrl-C 或 SIGTERM（容器/系统服务默认发 SIGTERM）
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

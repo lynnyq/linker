@@ -20,6 +20,9 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::settings::WindowBounds;
 
+/// 退出流程是否已经启动（避免 ExitRequested 被反复拦截）
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() {
     tauri::Builder::default()
         // 单实例必须最先注册：第二个实例启动时唤出已有窗口
@@ -126,10 +129,28 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build Linker")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            // Cmd+Q / 菜单退出等路径也要先停会话：UDP 传输要靠 FIN 才能让
+            // 服务端立刻下线，否则在线客户端计数会残留
+            RunEvent::ExitRequested { api, .. } => {
+                let state = app.state::<state::AppState>();
+                if state.controller.is_running()
+                    && !QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    api.prevent_exit();
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = app.state::<state::AppState>();
+                        let _ = commands::do_disconnect(&state).await;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        app.exit(0);
+                    });
+                }
+            }
+            RunEvent::Exit => {
                 app.state::<state::AppState>().persist_window();
                 tracing::info!("Linker 已退出");
             }
+            _ => {}
         });
 }

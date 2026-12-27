@@ -24,6 +24,7 @@ linkerd-proxy-stcp = { path = "../linkerd-proxy-stcp" }
 linkerd-proxy-socks = { path = "../linkerd-proxy-socks" }
 linkerd-dashboard = { path = "../linkerd-dashboard" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }

@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
+use linkerd_config::transport::TransportMode;
 use linkerd_yamux::YamuxStream;
 
 /// 打开一条 yamux 数据流的请求通道
@@ -48,6 +50,20 @@ pub struct UdpProxyEntry {
     pub socket: Option<Arc<tokio::net::UdpSocket>>,
 }
 
+/// proxy 归属键：用于识别「同一客户端的重连」
+///
+/// 同一 client_id 的旧会话若还占着同名同角色的 proxy，说明它一定是断线残留
+/// （客户端重启后旧连接未被及时感知），新会话注册成功后应立刻回收它。
+/// 带上 transport 与 role，保证「同一客户端的 TCP/UDP 双会话」和
+/// 「STCP/XTCP owner + visitor」不会被互相误杀。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProxyOwnerKey {
+    pub client_id: String,
+    pub transport: TransportMode,
+    pub proxy_name: String,
+    pub role: String,
+}
+
 /// 会话共享状态
 #[derive(Default)]
 pub struct SharedState {
@@ -63,6 +79,10 @@ pub struct SharedState {
     pub xtcp_nat: HashMap<String, NatEntry>,
     /// "session:proxy" → UDP 注册条目
     pub udp: HashMap<String, UdpProxyEntry>,
+    /// proxy 归属 → 当前持有它的 session_id
+    pub proxy_claims: HashMap<ProxyOwnerKey, u32>,
+    /// session_id → 取消信号（被同客户端的新连接顶替时用于立刻回收）
+    pub session_cancels: HashMap<u32, CancellationToken>,
     /// HTTP ingress 后台 task
     pub http_ingress: Option<JoinHandle<()>>,
 }
@@ -91,13 +111,55 @@ impl SharedState {
         self.tasks.remove(&(session_id, proxy_name.to_string()))
     }
 
-    /// 移除某会话的全部 listener，并清理其端口归属
+    /// 移除某会话的全部 listener，并清理其端口归属 / proxy 归属 / 取消信号
     pub fn remove_session(&mut self, session_id: u32) -> Vec<(String, JoinHandle<()>)> {
         self.port_owners.retain(|_, o| o.session_id != session_id);
         self.udp_port_owners.retain(|_, o| o.session_id != session_id);
+        self.proxy_claims.retain(|_, sid| *sid != session_id);
+        self.session_cancels.remove(&session_id);
         let keys: Vec<(u32, String)> =
             self.tasks.keys().filter(|(sid, _)| *sid == session_id).cloned().collect();
         keys.into_iter().filter_map(|k| self.tasks.remove(&k).map(|h| (k.1, h))).collect()
+    }
+
+    // ---- 会话取消信号 & proxy 归属 ----
+
+    /// 登记会话的取消信号（被同客户端的新连接顶替时用来立刻回收）
+    pub fn add_session(&mut self, session_id: u32, cancel: CancellationToken) {
+        self.session_cancels.insert(session_id, cancel);
+    }
+
+    /// 取某个会话的取消信号
+    pub fn session_cancel(&self, session_id: u32) -> Option<CancellationToken> {
+        self.session_cancels.get(&session_id).cloned()
+    }
+
+    /// 登记 proxy 归属，返回被顶替的旧 session_id（同一客户端的断线残留）
+    ///
+    /// - 未配置 client_id 时无法区分客户端，直接放弃接管（退化为空闲超时回收）
+    /// - 只允许更新的会话（session_id 更大）顶替旧会话，避免旧会话迟到的注册
+    ///   反过来把新会话踢掉
+    pub fn claim_proxy(
+        &mut self,
+        session_id: u32,
+        client_id: &str,
+        transport: TransportMode,
+        proxy_name: &str,
+        role: &str,
+    ) -> Option<u32> {
+        if client_id.is_empty() {
+            return None;
+        }
+        let key = ProxyOwnerKey {
+            client_id: client_id.to_string(),
+            transport,
+            proxy_name: proxy_name.to_string(),
+            role: role.to_string(),
+        };
+        if self.proxy_claims.get(&key).is_some_and(|&existing| existing > session_id) {
+            return None;
+        }
+        self.proxy_claims.insert(key, session_id).filter(|&old| old != session_id)
     }
 
     // ---- 端口归属 ----
