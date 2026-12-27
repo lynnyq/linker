@@ -14,10 +14,11 @@ bind_port = 7000
 # 认证（可选；不配 token 等于任何客户端都能接入，仅限可信网络）
 # token = "${LINKER_TOKEN}"
 
-# TLS（可选）
+# TLS（可选）：只有 tls_only = true 才会真正启用 TLS，仅填证书路径不会生效
+# 证书文件名与文档第 11 章「自签证书生成」的产物一致
 # tls_only = false
-# cert_file = "/etc/linkerd/cert.pem"
-# key_file = "/etc/linkerd/key.pem"
+# cert_file = "/etc/linkerd/server.pem"
+# key_file = "/etc/linkerd/server.key"
 # mTLS（双向认证）：必须同时开 tls_only 并给 ca_file
 # mtls_enable = false
 # ca_file = "/etc/linkerd/ca.pem"
@@ -41,7 +42,7 @@ bind_port = 7000
 addr = "127.0.0.1"
 port = 7002
 # user = "admin"
-# password = "${DASHBOARD_PASS}"
+# password = "${DASHBOARD_PASSWORD}"
 
 [metrics]
 enabled = true

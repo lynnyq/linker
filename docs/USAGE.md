@@ -162,9 +162,11 @@ token = "your-secret-token"
 
 # ---- TLS ----
 # 开启后强制 client 用 TLS 连接（普通 TCP 拒绝）
+# 注意：只有 tls_only = true 才启用 TLS，仅填证书路径不生效
+# 文件名与第 11 章「自签证书生成」的产物一致
 # tls_only = false
-# cert_file = "/etc/linkerd/cert.pem"    # Server 证书
-# key_file  = "/etc/linkerd/key.pem"    # Server 私钥
+# cert_file = "/etc/linkerd/server.pem"   # Server 证书
+# key_file  = "/etc/linkerd/server.key"   # Server 私钥
 # ca_file   = "/etc/linkerd/ca.pem"     # 可选：mTLS 时验证 client 证书
 # mtls_enable = false                    # 开启双向证书验证
 
@@ -298,8 +300,8 @@ token = "your-secret-token"
 # tls_enable = true               # Server 开了 tls_only 时必须开
 # ca_file = "/etc/linkerd/ca.pem"  # 自签证书时需要
 # insecure = true                 # 开发时跳过证书验证（生产别用）
-# cert_file = "client-cert.pem"   # mTLS 时需要
-# key_file  = "client-key.pem"
+# cert_file = "client.pem"        # mTLS 时需要，与第 11 章产物同名
+# key_file  = "client.key"
 
 # 隧道传输方式：默认 "tcp"；必须与 server 的 transport 一致才会走 UDP
 # 握手失败时按 fallback_to_tcp 自动退回 TCP（见第 12 章）
@@ -1067,6 +1069,21 @@ openssl x509 -in server.pem -text -noout | grep "Authority Key Identifier" -A1
 # ④ OpenSSL 验证链通
 openssl verify -CAfile ca.pem server.pem
 # 应输出: server.pem: OK
+```
+
+**部署到示例配置使用的目录**：示例配置默认读 `/etc/linkerd/`，生成物在
+当前目录，需要拷贝过去（Server 机器只需 ca/server，客户端证书只发到 client 机器）：
+
+```bash
+sudo install -d -m 755 /etc/linkerd
+sudo install -m 644 ca.pem /etc/linkerd/ca.pem
+sudo install -m 644 server.pem /etc/linkerd/server.pem
+sudo install -m 600 server.key /etc/linkerd/server.key
+
+# mTLS 时，在 client 机器上放：
+sudo install -m 644 ca.pem /etc/linkerd/ca.pem
+sudo install -m 644 client.pem /etc/linkerd/client.pem
+sudo install -m 600 client.key /etc/linkerd/client.key
 ```
 
 ### Server 端 TLS

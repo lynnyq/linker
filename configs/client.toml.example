@@ -5,7 +5,7 @@
 server_addr = "linker.example.com"
 server_port = 7000
 # token = "${LINKER_TOKEN}"
-# tls_enable = true
+# tls_enable = true                     # server 开了 tls_only 时必须开
 # ca_file = "/etc/linkerd/ca.pem"       # 自签 CA / mTLS 时配置
 # insecure = false                      # 仅开发：true 会跳过所有证书校验并忽略 ca_file
 # cert_file = "/etc/linkerd/client.pem" # mTLS 客户端证书，需与 key_file 成对

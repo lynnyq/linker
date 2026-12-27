@@ -47,10 +47,10 @@ bind_port = 7000
 # 鉴权 token，client 必须提供相同 token 才能握手
 # 不配 token = 任何客户端都能接入，仅限可信网络
 token = "your-secret-token-here"
-# 开启 TLS 则强制 client 用 TLS 连接
+# 开启 TLS 则强制 client 用 TLS 连接（仅填证书路径不生效，必须 tls_only = true）
 # tls_only = false
-# cert_file = "cert.pem"
-# key_file = "key.pem"
+# cert_file = "server.pem"
+# key_file = "server.key"
 # mTLS：必须同时开 tls_only 并提供 ca_file
 # mtls_enable = false
 # ca_file = "ca.pem"

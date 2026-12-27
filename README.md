@@ -98,8 +98,8 @@ token = "your-secret-token"
 
 # 可选 TLS（启用时把 tls_only 改为 true，并同时配置 cert_file/key_file）
 # tls_only = true
-# cert_file = "/etc/linkerd/cert.pem"
-# key_file  = "/etc/linkerd/key.pem"
+# cert_file = "/etc/linkerd/server.pem"
+# key_file  = "/etc/linkerd/server.key"
 
 [dashboard]
 addr = "127.0.0.1"

@@ -1,6 +1,6 @@
 # Linker 生产部署文档
 
-> 最后更新: 2026-12-16
+> 最后更新: 2026-12-27
 
 ---
 
@@ -18,14 +18,21 @@
 
 ### 1.2 编译 Release 二进制
 
-参考 [BUILD.md](BUILD.md)，最终产物：
+参考 [BUILD.md](BUILD.md)。编译前必须装 `protoc`（`linkerd-protocol/build.rs` 依赖它）：
 
 ```bash
-cargo build --release --features full
+# Debian/Ubuntu: sudo apt-get install -y protobuf-compiler
+# macOS:         brew install protobuf
+protoc --version
+
+cargo build --release --locked -p linkerd-server -p linkerd-client
 # 产物:
 # target/release/linkerd-server   ← 服务端
 # target/release/linkerd-client   ← 客户端
 ```
+
+> Dashboard 与 Metrics 已默认编译进 `linkerd-server`，不需要 `--features full`
+> （该 feature 只是 `linkerd-server` 里的空占位，工作区根目录也不会校验它）。
 
 把二进制传到服务器：
 
@@ -37,9 +44,12 @@ scp target/release/linkerd-client user@client-host:/usr/local/bin/
 ### 1.3 生成生产配置
 
 ```bash
+mkdir -p /etc/linkerd
 linkerd-server --gen-config > /etc/linkerd/server.toml
 linkerd-client --gen-config > /etc/linkerd/client.toml
 ```
+
+> `--gen-config` 的 Dashboard / Metrics 默认绑 `0.0.0.0`，公网机器要手动改成 `127.0.0.1`。
 
 然后编辑配置文件。**生产环境必须：**
 
@@ -59,6 +69,8 @@ linkerd-client --gen-config > /etc/linkerd/client.toml
 Description=Linker Server (frps replacement)
 After=network-online.target
 Wants=network-online.target
+# 没有配置文件就不启动，避免 enable 后刷失败日志
+ConditionPathExists=/etc/linkerd/server.toml
 
 [Service]
 Type=simple
@@ -66,11 +78,11 @@ ExecStart=/usr/local/bin/linkerd-server -c /etc/linkerd/server.toml
 Restart=on-failure
 RestartSec=5s
 
-# 如果用了 .env 文件，改成 /etc/linkerd/.env
-EnvironmentFile=/etc/linkerd/.env
+# 可选 .env：前面的 '-' 表示文件不存在也不影响启动
+EnvironmentFile=-/etc/linkerd/.env
 
-# 资源限制
-LimitNOFILE=65536         # 提高 FD 限制（每个 client 占几条连接）
+# 资源限制（每个 client 会占多条连接）
+LimitNOFILE=65536
 LimitNPROC=4096
 
 # 安全加固
@@ -90,6 +102,8 @@ Group=linkerd
 [Install]
 WantedBy=multi-user.target
 ```
+
+> deb/rpm 包自带同名 unit，二进制路径是 `/usr/bin/linkerd-server`；本机 scp 安装则按上例用 `/usr/local/bin`。
 
 ### 2.2 创建专用用户
 
@@ -112,11 +126,11 @@ chmod 640 /etc/linkerd/server.toml
 ### 2.3 .env 文件（存敏感配置）
 
 ```bash
-# /etc/linkerd/.env
+# /etc/linkerd/.env（server 端）
 LINKER_TOKEN=your-strong-random-token-here
 DASHBOARD_PASSWORD=another-strong-password
-STCP_KEY=your-stcp-secret
-XTCP_KEY=your-xtcp-secret
+# 注意：STCP_KEY / XTCP_KEY 是 client.toml 里 secret_key 引用的变量，
+# 应放在 client 机器的 .env，不要配在 server 上
 ```
 
 ```bash
@@ -154,7 +168,8 @@ Type=simple
 ExecStart=/usr/local/bin/linkerd-client -c /etc/linkerd/client.toml
 Restart=on-failure
 RestartSec=10s
-EnvironmentFile=/etc/linkerd/.env
+# 可选 .env：client 侧的 STCP_KEY / XTCP_KEY 等放这里
+EnvironmentFile=-/etc/linkerd/.env
 LimitNOFILE=65536
 User=linkerd
 Group=linkerd
@@ -172,10 +187,10 @@ WantedBy=multi-user.target
 
 ```dockerfile
 # ===== 编译阶段 =====
-FROM rust:1.100 AS builder
+FROM rust:1.100.1 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev && \
+    protobuf-compiler && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
@@ -184,12 +199,12 @@ COPY crates ./crates
 COPY proto ./proto
 COPY rustfmt.toml ./
 
-RUN cargo build --release --features full
+RUN cargo build --release --locked -p linkerd-server -p linkerd-client
 
 # ===== 运行阶段（最小基础镜像）=====
 FROM debian:bookworm-slim
 
-# 时区 + TLS CA
+# CA 证书（客户端校验用）+ tini（作为 PID 1 正确转发信号）
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates tini && \
     rm -rf /var/lib/apt/lists/*
@@ -201,7 +216,7 @@ COPY --from=builder /build/target/release/linkerd-client /usr/local/bin/linkerd-
 
 RUN chmod +x /usr/local/bin/linkerd-*
 
-EXPOSE 7000 7002 7003
+EXPOSE 7000 7002 7003 8080
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
 USER linkerd
@@ -224,11 +239,16 @@ services:
     image: linkerd:latest
     container_name: linkerd-server
     restart: unless-stopped
-    user: "1000:1000"
+    # 镜像里已是 USER linkerd；挂载的 server.toml / .env 需对该用户可读，
+    # 想改用固定 uid 时再取消下面一行（需同步 chown 挂载文件）
+    # user: "1000:1000"
     ports:
       - "7000:7000"       # 控制端口
       - "6000-6100:6000-6100"  # TCP 代理端口范围（按需开放）
       - "8080:8080"       # HTTP ingress（按需开放）
+      # - "7000:7000/udp" # 仅 transport = "udp" 时开放 UDP 隧道
+      # - "7002:7002"     # Dashboard（不建议公网，按需临时映射）
+      # - "7003:7003"     # Metrics（同上）
     volumes:
       - ./server.toml:/etc/linkerd/server.toml:ro
       - ./.env:/etc/linkerd/.env:ro
@@ -311,56 +331,150 @@ systemctl list-timers | grep certbot    # 确认定时器在跑
 certbot renew --deploy-hook "systemctl restart linkerd-server"
 ```
 
-### 4.2 方案 B：自签名证书（内网测试）
+### 4.2 方案 B：自签 CA + Server 证书（内网 / 无域名）
+
+> - rustls/webpki **只校验 SAN，不看 CN**；用 IP 直连必须写成 `IP:1.2.3.4`
+> - 证书必须是 **v3**：老 OpenSSL（如 macOS 自带）不加扩展会产出 v1，握手报 `UnsupportedCertVersion`
+> - 下面命令与 [USAGE.md](USAGE.md) 第 11 章一致，已实测命令可执行、产物为 v3 且 `openssl verify` 通过（满足 rustls 对 SAN + v3 的要求）
+
+**Step 0：最小 CA 配置**（屏蔽系统默认 openssl.cnf，避免扩展重复）
 
 ```bash
-# 生成
-openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
-  -keyout server.key -out server.crt \
-  -subj "/CN=linker.local" \
-  -addext "subjectAltName=DNS:linker.local,IP:192.168.1.100"
+cat > /tmp/linker-ca.cnf <<'EOF'
+[req]
+distinguished_name = req_dn
+prompt = no
+x509_extensions = v3_ca
 
-# client 端把 server.crt（或签发它的 CA）配置为 ca_file
-# 仅限开发测试也可设置 tls_enable = true + insecure = true；这会跳过全部证书校验，生产禁用
+[req_dn]
+CN = Linker CA
+
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
 ```
 
-### 4.3 方案 C：mTLS 双向认证
-
-如果安全要求高，要求每个 client 也提供证书：
+**Step 1：CA + Server 证书**
 
 ```bash
-# 1. 创建 CA
+# CA 根证书
 openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
-  -keyout ca.key -out ca.crt -subj "/CN=Linker CA"
+  -keyout ca.key -out ca.pem -config /tmp/linker-ca.cnf
 
-# 2. Server 证书（由 CA 签发）
-openssl req -new -keyout server.key -out server.csr -subj "/CN=linker.yourdomain.com"
-openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
-  -out server.crt -days 825 -sha256
+# Server 证书：SAN 换成实际域名 / IP
+cat > /tmp/linker-server.cnf <<'EOF'
+[req]
+distinguished_name = req_dn
+prompt = no
 
-# 3. Client 证书（每个 client 一份）
-openssl req -new -keyout client.key -out client.csr -subj "/CN=client-001"
-openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
-  -out client.crt -days 825 -sha256
+[req_dn]
+CN = linker.local
+
+[v3_ext]
+subjectAltName = DNS:linker.local,IP:192.168.1.100
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+EOF
+
+openssl req -newkey rsa:2048 -nodes \
+  -keyout server.key -out server.csr \
+  -config /tmp/linker-server.cnf
+openssl x509 -req -sha256 -days 365 \
+  -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out server.pem \
+  -extfile /tmp/linker-server.cnf -extensions v3_ext
+
+# 必须全部通过再继续
+openssl x509 -in server.pem -text -noout | head -3   # 应看到 Version: 3 (0x2)
+openssl verify -CAfile ca.pem server.pem              # 应输出 server.pem: OK
+```
+
+**部署到 `/etc/linkerd/certs`：**
+
+```bash
+sudo install -d -m 755 /etc/linkerd/certs
+sudo install -m 644 ca.pem /etc/linkerd/certs/ca.pem
+sudo install -m 644 server.pem /etc/linkerd/certs/server.pem
+sudo install -m 600 server.key /etc/linkerd/certs/server.key
 ```
 
 **server.toml：**
 
 ```toml
+[common]
 tls_only = true
-cert_file = "/etc/linkerd/certs/server.crt"
+cert_file = "/etc/linkerd/certs/server.pem"
 key_file  = "/etc/linkerd/certs/server.key"
-ca_file   = "/etc/linkerd/certs/ca.crt"     # 验证 client 证书
+```
+
+**client.toml**（把 `ca.pem` 拷到 client 机器的同一路径）：
+
+```toml
+[common]
+tls_enable = true
+ca_file   = "/etc/linkerd/certs/ca.pem"
+```
+
+> 仅开发测试可改用 `tls_enable = true` + `insecure = true` 跳过全部证书校验（会忽略 ca_file，生产禁用）。
+
+### 4.3 方案 C：mTLS 双向认证
+
+在 4.2 的 CA / Server 证书基础上，再给每个 client 签一份证书（`-extfile` 不能省，否则客户端证书同样是 v1）：
+
+```bash
+cat > /tmp/linker-client.cnf <<'EOF'
+[req]
+distinguished_name = req_dn
+prompt = no
+
+[req_dn]
+CN = client-001
+
+[v3_ext]
+extendedKeyUsage = clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+EOF
+
+openssl req -newkey rsa:2048 -nodes \
+  -keyout client.key -out client.csr \
+  -config /tmp/linker-client.cnf
+openssl x509 -req -sha256 -days 365 \
+  -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out client.pem \
+  -extfile /tmp/linker-client.cnf -extensions v3_ext
+
+openssl verify -CAfile ca.pem client.pem   # client.pem: OK
+
+# 部署到 client 机器（server 端不要放 client.key）
+sudo install -d -m 755 /etc/linkerd/certs
+sudo install -m 644 ca.pem /etc/linkerd/certs/ca.pem
+sudo install -m 644 client.pem /etc/linkerd/certs/client.pem
+sudo install -m 600 client.key /etc/linkerd/certs/client.key
+```
+
+**server.toml：**（`mtls_enable = true` 必须同时开 `tls_only = true` 且提供 `ca_file`，否则配置校验直接报错）
+
+```toml
+[common]
+tls_only = true
 mtls_enable = true
+cert_file = "/etc/linkerd/certs/server.pem"
+key_file  = "/etc/linkerd/certs/server.key"
+ca_file   = "/etc/linkerd/certs/ca.pem"     # 验证 client 证书
 ```
 
 **client.toml：**
 
 ```toml
+[common]
 tls_enable = true
-ca_file   = "/etc/linkerd/certs/ca.crt"
-cert_file = "/etc/linkerd/certs/client.crt"
-key_file  = "/etc/linkerd/certs/client.key"
+ca_file   = "/etc/linkerd/certs/ca.pem"
+cert_file = "/etc/linkerd/certs/client.pem"
+key_file  = "/etc/linkerd/certs/client.key"   # cert_file/key_file 必须成对
 ```
 
 ### 4.4 证书权限
@@ -368,7 +482,7 @@ key_file  = "/etc/linkerd/certs/client.key"
 ```bash
 chown -R linkerd:linkerd /etc/linkerd/certs
 chmod 600 /etc/linkerd/certs/*.key
-chmod 644 /etc/linkerd/certs/*.crt
+chmod 644 /etc/linkerd/certs/*.pem
 ```
 
 ---
@@ -434,6 +548,9 @@ ssh -L 7002:127.0.0.1:7002 user@vps
 # 然后浏览器访问 http://localhost:7002
 
 # 方法 2：Dashboard 配 user + password + 内网端口
+```
+
+```toml
 [dashboard]
 addr = "0.0.0.0"
 port = 7002
@@ -457,25 +574,29 @@ RUST_LOG=info linkerd-server -c server.toml
 JSON 格式（接入 ELK / Loki）：
 
 ```bash
-RUST_LOG=info,RUST_LOG_FORMAT=json linkerd-server -c server.toml
+RUST_LOG=info RUST_LOG_FORMAT=json linkerd-server -c server.toml
 ```
 
 ### 6.2 日志级别
 
 | 级别 | 适用场景 |
 |---|---|
-| `info` | 生产默认，记录启动/连接/关键事件 |
+| `info` | 生产建议级别，记录启动/连接/关键事件 |
 | `debug` | 排查问题，记录每个代理注册详情 |
 | `trace` | 极限调试，字节级转发日志（会刷屏） |
 | `warn` | 可恢复异常（重连中、心跳超时） |
 | `error` | 不可恢复错误（listener 崩溃、yamux 连接彻底断开） |
 
+> 未设置 `RUST_LOG` 时程序默认用 `info,linker=debug`（本项目自己的日志是 debug 级）。
+
 ```bash
-# 临时改级别（不改代码重启就行）
-RUST_LOG=debug systemctl restart linkerd-server
-# 或用 systemd 的方式
+# 临时改级别：systemd 服务不继承当前 shell 的环境变量，
+# 必须用 drop-in（`RUST_LOG=debug systemctl restart` 不会生效）
 systemctl edit linkerd-server
-# 在 [Service] 段加 Environment="RUST_LOG=debug"
+# 在打开的编辑器里加：
+# [Service]
+# Environment="RUST_LOG=debug"
+systemctl restart linkerd-server
 ```
 
 ### 6.3 journalctl 常用命令
@@ -562,7 +683,9 @@ port = 7003
 | `linkerd_xtcp_p2p_success_total` / `linkerd_xtcp_p2p_failure_total` | Counter | XTCP 打洞成功 / 失败回退次数 |
 | `linkerd_socks_egress_denied_total` | Counter | SOCKS 出站被策略拒绝的次数 |
 
-每个 proxy 的独立流量请看 Dashboard `/api/proxies`。`linkerd_reconnect_*` 与 `linkerd_transport_fallback_total` 是 client 进程内指标，不在 server 的 `/metrics` 中。
+每个 proxy 的独立流量请看 Dashboard `/api/proxies`。`linkerd_reconnect_*`、
+`linkerd_transport_fallback_total`、`linkerd_transport_udp_*` 由 client 侧计数，
+而 client 没有启动 metrics exporter，因此不会出现在 server 的 `/metrics` 里。
 
 ### 7.3 Grafana Dashboard
 
@@ -639,16 +762,17 @@ groups:
 
 ## 8. 升级流程
 
-### 8.1 小版本升级（不中断）
+### 8.1 小版本升级（秒级 downtime）
 
 ```bash
-# 1. 下载新版二进制
-wget https://github.com/lynnyq/linker/releases/download/v0.x.x/linkerd-server-linux-amd64
-chmod +x linkerd-server-linux-amd64
+# 1. 下载 CLI 包（内含 linkerd-server 与 linkerd-client）
+ver=0.x.x
+wget "https://github.com/lynnyq/linker/releases/download/v${ver}/linker-cli_${ver}_x86_64-unknown-linux-gnu.tar.gz"
+tar -xzf "linker-cli_${ver}_x86_64-unknown-linux-gnu.tar.gz"
 
 # 2. 替换
 systemctl stop linkerd-server
-cp linkerd-server-linux-amd64 /usr/local/bin/linkerd-server
+sudo install -m 755 "linker-cli_${ver}_x86_64-unknown-linux-gnu/linkerd-server" /usr/local/bin/linkerd-server
 systemctl start linkerd-server
 
 # 3. 验证
@@ -656,10 +780,14 @@ systemctl status linkerd-server
 journalctl -u linkerd-server --since "2 min ago"
 ```
 
-### 8.2 滚动升级（零中断）
+> 也可直接用 deb / rpm / dmg / exe 安装包；它们把二进制装到 `/usr/bin/linkerd-server`，
+> 并自带指向该路径的 systemd unit。
 
-如果有多个 server 实例（HA 场景），逐个替换即可。
-单机场景只能接受几秒 downtime（新进程启动快，通常 < 1s）。
+### 8.2 关于零中断
+
+server 是有状态单实例：客户端会话、代理端口注册、统计都在进程内，没有多实例共享状态，
+因此重启必然带来短暂 downtime（新进程启动通常 < 1s，客户端会按指数退避自动重连并重新注册代理）。
+多实例 HA 不在当前支持范围，无法通过"逐个替换"实现零中断。
 
 ### 8.3 配置迁移
 
@@ -705,7 +833,7 @@ lsof -i -P -n | grep linkerd-server
 
 ```bash
 ss -tlnp | grep linkerd-server
-ss -ulnp | grep linkerd-server     # UDP proxy
+ss -ulnp | grep linkerd-server     # UDP 隧道 / UDP 代理
 ```
 
 ### 9.4 快速诊断 Checklist
@@ -720,8 +848,8 @@ journalctl -u linkerd-server --since "5 min ago" | tail -30
 # 3. 端口监听
 ss -tlnp | grep -E "(7000|7002|7003)"
 
-# 4. Dashboard API 直接调一下
-curl -s http://127.0.0.1:7002/api/status | jq
+# 4. Dashboard API 直接调一下（配了 Basic Auth 时所有端点都要 -u，含 /api/health）
+curl -s -u admin:你的密码 http://127.0.0.1:7002/api/status | jq
 
 # 5. Metrics 接口
 curl -s http://127.0.0.1:7003/metrics | grep -E "^linkerd_"
@@ -740,13 +868,13 @@ nc -zv linker.yourdomain.com 7000
 - [ ] token 只在 `.env` 中引用，不硬编码进 toml
 - [ ] `.env` 文件权限 `600`，属主非 root
 - [ ] Dashboard 配了 user + password
-- [ ] Metrics 绑在 `127.0.0.1:7003`
+- [ ] Metrics 已从默认的 `0.0.0.0:7003` 改成 `127.0.0.1:7003`
 - [ ] dry-run 通过
 - [ ] systemd service 文件已配置 Restart=on-failure
 - [ ] systemd service 已设 LimitNOFILE
 - [ ] 防火墙只开放必要端口（7000 + 代理端口）
 - [ ] Dashboard + Metrics 端口**不直接暴露公网**
-- [ ] 二进制是 `--release` + `--features full` 编译
+- [ ] 二进制是 `--release` 编译（`-p linkerd-server -p linkerd-client`，dashboard/metrics 已内置）
 - [ ] TLS 证书已配（如果要加密传输），权限正确
 
 ### Server 启动后
@@ -758,7 +886,7 @@ nc -zv linker.yourdomain.com 7000
 - [ ] 外部能连通 7000 端口
 - [ ] 客户端能握手并注册代理
 - [ ] TCP proxy 端到端能通（从公网连 server:proxy_port → 内网服务有响应）
-- [ ] `linkerd_proxy_connections_active` 有数值变化
+- [ ] `linkerd_server_clients_connected` / `linkerd_relay_bytes_total` 有数值变化
 
 ### 安全
 
