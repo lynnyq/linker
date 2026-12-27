@@ -104,8 +104,11 @@ async fn test_e2e_tcp_proxy_full_pipeline() {
             let (stream, _) = server_listener.accept().await.unwrap();
             let yamux = linkerd_yamux::YamuxServerConnection::new(stream);
             server_ready_tx.send(()).await.unwrap();
-            let _ =
-                linkerd_server::handle_session(yamux, Some(&token), None, None, None, None).await;
+            let _ = linkerd_server::handle_session(
+                yamux,
+                linkerd_server::SessionOptions { token: Some(token.clone()), ..Default::default() },
+            )
+            .await;
         }
     });
     println!("[E2E] ② linkerd-server on {server_addr}");
@@ -139,6 +142,7 @@ async fn test_e2e_tcp_proxy_full_pipeline() {
             proxy_name: proxy_name.into(),
             proxy_type: "tcp".into(),
             config: Default::default(),
+            request_id: 1,
         })),
     })
     .await
@@ -261,8 +265,11 @@ async fn test_e2e_tcp_proxy_over_udp_transport() {
             let (stream, peer) = udp_listener.accept().await.expect("udp accept");
             println!("[E2E][UDP] ② server accepted udp session from {peer}");
             let yamux = linkerd_yamux::YamuxServerConnection::new(stream);
-            let _ =
-                linkerd_server::handle_session(yamux, Some(&token), None, None, None, None).await;
+            let _ = linkerd_server::handle_session(
+                yamux,
+                linkerd_server::SessionOptions { token: Some(token.clone()), ..Default::default() },
+            )
+            .await;
         }
     });
 
@@ -293,6 +300,7 @@ async fn test_e2e_tcp_proxy_over_udp_transport() {
             proxy_name: proxy_name.into(),
             proxy_type: "tcp".into(),
             config: Default::default(),
+            request_id: 1,
         })),
     })
     .await

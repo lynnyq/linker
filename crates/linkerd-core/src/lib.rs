@@ -10,12 +10,14 @@ pub mod config;
 pub mod error;
 pub mod logging;
 pub mod metrics;
+pub mod net;
 pub mod state;
 pub mod tls;
 
 pub use error::{LinkerError, LinkerResult};
 pub use logging::init_logging;
 pub use metrics::init_metrics;
+pub use net::{Cidr, EgressPolicy};
 pub use state::{ClientInfo, DashboardState, ProxyInfo};
 
 /// 代理类型标识

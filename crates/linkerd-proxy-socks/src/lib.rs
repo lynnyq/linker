@@ -20,26 +20,32 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use linkerd_core::{DashboardState, LinkerResult};
+use linkerd_core::{DashboardState, LinkerError, LinkerResult};
 use linkerd_protocol::framed::FramedStream;
 use linkerd_protocol::message::Payload;
 use linkerd_protocol::{Message, SocksRequest, SocksResponse};
-use linkerd_proxy_tcp::{relay, relay_with_stats};
+use linkerd_proxy_tcp::relay_with_stats;
 use linkerd_yamux::YamuxStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Client 开 yamux stream 的请求通道（和 linkerd-yamux 保持一致的类型别名）
 pub type OpenSender =
     mpsc::Sender<tokio::sync::oneshot::Sender<Result<YamuxStream, yamux::ConnectionError>>>;
 
-/// 当前活跃会话的 open_tx 共享槽位
+/// 当前活跃会话的句柄：开流通道 + 本会话的统计键
 ///
-/// listener 只在进程启动时 bind 一次，重连时由新会话刷新槽位，
-/// 避免旧会话的 listener 长期占用端口、或继续用已断开的会话开流。
-pub type SharedOpenSender = Arc<Mutex<Option<OpenSender>>>;
+/// 本地 listener 在进程内只启动一次；重连时由新会话刷新这个槽位，
+/// 避免旧会话断开后 listener 继续用已失效的 open_tx。
+#[derive(Clone)]
+pub struct SessionHandle {
+    pub open_tx: OpenSender,
+    pub stats_key: String,
+}
+
+pub type SharedOpenSender = Arc<Mutex<Option<SessionHandle>>>;
 
 /// 新建一个空的共享槽位
 pub fn shared_open_sender() -> SharedOpenSender {
@@ -112,6 +118,7 @@ pub async fn start_socks_proxy(
     config: SocksConfig,
     opener: SharedOpenSender,
     proxy_name: String,
+    stats: Option<DashboardState>,
 ) -> LinkerResult<()> {
     let listener = TcpListener::bind(&config.bind_addr).await?;
     let addr = listener.local_addr()?;
@@ -143,9 +150,12 @@ pub async fn start_socks_proxy(
         let opener = opener.clone();
         let config = config.clone();
         let proxy_name = proxy_name.clone();
+        let stats = stats.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_socks_client(client_stream, opener, config, proxy_name).await {
+            if let Err(e) =
+                handle_socks_client(client_stream, opener, config, proxy_name, stats).await
+            {
                 warn!("SOCKS client handler error: {e}");
             }
         });
@@ -161,6 +171,7 @@ async fn handle_socks_client(
     opener: SharedOpenSender,
     config: SocksConfig,
     proxy_name: String,
+    stats: Option<DashboardState>,
 ) -> LinkerResult<()> {
     // ---- Phase 1: SOCKS5 认证协商 ----
     let (need_auth, method) = match negotiate_auth(&mut client, &config).await {
@@ -205,31 +216,39 @@ async fn handle_socks_client(
     };
 
     // 取当前活跃会话的 open_tx（重连时上层刷新此槽位）
-    let open_tx = {
+    let handle = {
         let guard = opener.lock().expect("socks opener poisoned");
         guard.clone()
     };
-    let Some(open_tx) = open_tx else {
+    let Some(SessionHandle { open_tx, stats_key }) = handle else {
         warn!(target = %target_addr, "no active tunnel session, rejecting SOCKS CONNECT");
         send_reply(&mut client, REPLY_GENERAL_FAILURE).await;
         return Ok(());
     };
+    let open_tx = open_tx;
 
-    let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
-    if open_tx.send(oneshot_tx).await.is_err() {
-        send_reply(&mut client, REPLY_GENERAL_FAILURE).await;
-        return Err(linkerd_core::LinkerError::Yamux("yamux driver gone".into()));
-    }
+    let open_result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
+        open_tx
+            .send(oneshot_tx)
+            .await
+            .map_err(|_| LinkerError::Yamux("yamux driver gone".into()))?;
+        oneshot_rx
+            .await
+            .map_err(|_| LinkerError::Yamux("driver dropped".into()))?
+            .map_err(|e| LinkerError::Yamux(e.to_string()))
+    })
+    .await;
 
-    let yamux_stream: YamuxStream = match oneshot_rx.await {
+    let yamux_stream: YamuxStream = match open_result {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             send_reply(&mut client, REPLY_GENERAL_FAILURE).await;
-            return Err(linkerd_core::LinkerError::Yamux(e.to_string()));
+            return Err(e);
         }
         Err(_) => {
             send_reply(&mut client, REPLY_GENERAL_FAILURE).await;
-            return Err(linkerd_core::LinkerError::Yamux("driver dropped".into()));
+            return Err(LinkerError::Yamux("open stream timeout".into()));
         }
     };
 
@@ -275,7 +294,7 @@ async fn handle_socks_client(
     let ys = framed.into_inner();
 
     // relay yamux stream ↔ 本地应用 TCP stream
-    match relay(ys, client).await {
+    match relay_with_stats(ys, client, stats, &stats_key, true).await {
         Ok((ab, ba)) => {
             info!(
                 bytes_in = ab,
@@ -284,7 +303,22 @@ async fn handle_socks_client(
                 "SOCKS relay closed"
             );
         }
-        Err(e) => warn!("SOCKS relay error: {e}"),
+        Err(e) if is_peer_disconnect(&e) => {
+            debug!(
+                error = %e,
+                connection_id,
+                target = format!("{}:{}", target_addr, target_port),
+                "SOCKS relay closed by peer"
+            );
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                connection_id,
+                target = format!("{}:{}", target_addr, target_port),
+                "SOCKS relay error"
+            );
+        }
     }
 
     Ok(())
@@ -327,8 +361,8 @@ async fn negotiate_auth(
         return Err(linkerd_core::LinkerError::Connection("SOCKS methods read failed".into()));
     }
 
-    // 选择认证方法
-    let need_auth = config.username.is_some();
+    // 选择认证方法：配置了 password 就必须走用户名/密码认证
+    let need_auth = config.password.is_some();
     let chosen_method = if need_auth {
         if methods.contains(&AUTH_USER_PASS) { AUTH_USER_PASS } else { AUTH_NONE_ACCEPTABLE }
     } else {
@@ -377,8 +411,10 @@ async fn do_username_password_auth(
     let user_str = String::from_utf8_lossy(&user).to_string();
     let pass_str = String::from_utf8_lossy(&pass).to_string();
 
-    let auth_ok = config.username.as_deref() == Some(&user_str)
-        && config.password.as_deref() == Some(&pass_str);
+    // 语义：secret_key 只作为密码；用户名可选（配置了才校验用户名）
+    let user_ok = config.username.as_deref().map(|u| u == user_str).unwrap_or(true);
+    let pass_ok = config.password.as_deref() == Some(&pass_str);
+    let auth_ok = user_ok && pass_ok;
 
     let reply: [u8; 2] = [0x01, if auth_ok { 0x00 } else { 0x01 }];
     client.write_all(&reply).await?;
@@ -490,31 +526,63 @@ async fn send_reply(client: &mut tokio::net::TcpStream, reply_code: u8) {
     let _ = client.flush().await;
 }
 
+fn is_peer_disconnect(error: &LinkerError) -> bool {
+    matches!(
+        error,
+        LinkerError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+    )
+}
+
 // ============================================================================
 // Server 侧处理 SocksRequest（供 linkerd-server 调用）
 // ============================================================================
 
 /// Server 收到 Client 的 SocksRequest 后执行：connect 目标地址 + relay
 ///
-/// 这个函数由 linkerd-server 的 handle_session 主循环调用
-/// 流程:
-///   1. Server 已在 yamux inbound stream 上收到 SocksRequest
-///   2. Server TCP connect 目标 addr:port
-///   3. Server 回 SocksResponse(success=true)
-///   4. Server relay yamux stream ↔ 目标 TCP 连接
+/// `policy` 非空时按出站策略校验目标（默认拒绝私网/回环），`stats_key` 用于流量归因。
 pub async fn handle_socks_request(
     yamux_stream: YamuxStream,
     req: SocksRequest,
     dashboard: Option<DashboardState>,
+    stats_key: &str,
+    policy: Option<&linkerd_core::EgressPolicy>,
 ) -> LinkerResult<()> {
     let target = format!("{}:{}", req.target_addr, req.target_port);
     info!(target = %target, connection_id = req.connection_id, proxy = %req.proxy_name,
         "SOCKS request: connecting target");
 
+    // ---- 出站策略 ----
+    let connect_target = match resolve_target(&req, policy).await {
+        Ok(t) => t,
+        Err(reason) => {
+            metrics::counter!(linkerd_core::metrics::names::SOCKS_EGRESS_DENIED_TOTAL).increment(1);
+            warn!(target = %target, reason = %reason, "SOCKS egress denied");
+            let mut framed = FramedStream::new(yamux_stream);
+            let _ = framed
+                .send(&Message {
+                    session_id: 0,
+                    payload: Some(Payload::SocksResp(SocksResponse {
+                        connection_id: req.connection_id,
+                        success: false,
+                        error: reason,
+                    })),
+                })
+                .await;
+            return Ok(());
+        }
+    };
+
     // Server connect 目标
     let target_stream = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::net::TcpStream::connect(&target),
+        tokio::net::TcpStream::connect(&connect_target),
     )
     .await
     {
@@ -523,7 +591,7 @@ pub async fn handle_socks_request(
             s
         }
         Ok(Err(e)) => {
-            warn!(target = %target, error = %e, "SOCKS: connect target failed");
+            warn!(target = %connect_target, error = %e, "SOCKS: connect target failed");
             let mut framed = FramedStream::new(yamux_stream);
             let _ = framed
                 .send(&Message {
@@ -538,7 +606,7 @@ pub async fn handle_socks_request(
             return Ok(());
         }
         Err(_) => {
-            warn!(target = %target, "SOCKS: connect target timeout");
+            warn!(target = %connect_target, "SOCKS: connect target timeout");
             let mut framed = FramedStream::new(yamux_stream);
             let _ = framed
                 .send(&Message {
@@ -577,13 +645,81 @@ pub async fn handle_socks_request(
 
     // relay: yamux (client side) ↔ target TCP
     // yamux = 隧道，target = 外部网络 → target→yamux 计为入站
-    match relay_with_stats(ys, target_stream, dashboard, &req.proxy_name, false).await {
+    match relay_with_stats(ys, target_stream, dashboard, stats_key, false).await {
         Ok((ab, ba)) => {
-            info!(bytes_in = ba, bytes_out = ab, target = %target,
+            info!(bytes_in = ba, bytes_out = ab, target = %connect_target,
                 "SOCKS server relay closed");
         }
-        Err(e) => warn!(target = %target, "SOCKS server relay error: {e}"),
+        Err(e) if is_peer_disconnect(&e) => {
+            debug!(
+                error = %e,
+                target = %connect_target,
+                connection_id = req.connection_id,
+                "SOCKS server relay closed by peer"
+            );
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                target = %connect_target,
+                connection_id = req.connection_id,
+                "SOCKS server relay error"
+            );
+        }
     }
 
     Ok(())
+}
+
+/// 解析并校验 SOCKS 出站目标，返回实际 connect 的 `host:port`
+///
+/// - 没有策略：直接使用原目标（服务端解析域名）
+/// - 有策略：IP 直接校验；域名先解析，再逐个校验，全部被拒则失败
+async fn resolve_target(
+    req: &SocksRequest,
+    policy: Option<&linkerd_core::EgressPolicy>,
+) -> Result<String, String> {
+    let port = req.target_port as u16;
+    let Some(policy) = policy else {
+        return Ok(format!("{}:{}", req.target_addr, port));
+    };
+
+    if let Ok(ip) = req.target_addr.parse::<std::net::IpAddr>() {
+        return if policy.allows(ip) {
+            Ok(format!("{ip}:{port}"))
+        } else {
+            Err(format!("target {ip} is blocked by SOCKS egress policy"))
+        };
+    }
+
+    let addrs = tokio::net::lookup_host((req.target_addr.as_str(), port))
+        .await
+        .map_err(|e| format!("dns resolution failed for {}: {e}", req.target_addr))?;
+    let allowed: Vec<std::net::SocketAddr> = addrs.filter(|a| policy.allows(a.ip())).collect();
+    allowed.first().map(|a| a.to_string()).ok_or_else(|| {
+        format!("target domain {} resolves only to blocked addresses", req.target_addr)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_common_peer_disconnects() {
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(is_peer_disconnect(&LinkerError::Io(kind.into())));
+        }
+    }
+
+    #[test]
+    fn keeps_other_errors_actionable() {
+        assert!(!is_peer_disconnect(&LinkerError::Io(std::io::ErrorKind::TimedOut.into())));
+        assert!(!is_peer_disconnect(&LinkerError::Yamux("connection lost".into())));
+    }
 }

@@ -24,5 +24,8 @@ tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 webpki-roots = { workspace = true }
 
+[dev-dependencies]
+rcgen = "0.13"
+
 [lints]
 workspace = true

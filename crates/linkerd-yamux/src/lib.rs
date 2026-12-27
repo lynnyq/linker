@@ -141,25 +141,31 @@ fn yamux_err(e: yamux::ConnectionError) -> LinkerError {
 }
 
 type OpenResponse = Result<YamuxStream, yamux::ConnectionError>;
-
-fn spawn_driver<S>(
-    yamux_conn: Connection<TokioIo<S>>,
-) -> (
+type DriverHandles = (
     mpsc::Receiver<LinkerResult<YamuxStream>>,
     mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>>,
+    mpsc::Sender<()>,
     tokio::task::JoinHandle<()>,
-)
+);
+
+fn spawn_driver<S>(yamux_conn: Connection<TokioIo<S>>) -> DriverHandles
 where
     S: TokioAsyncRead + TokioAsyncWrite + Unpin + Send + 'static,
 {
     let (inbound_tx, inbound_rx) = mpsc::channel(64);
     let (open_tx, mut open_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<OpenResponse>>(64);
+    let (close_tx, mut close_rx) = mpsc::channel(1);
 
     let task = tokio::spawn(async move {
         use futures::future::poll_fn;
         let mut conn = yamux_conn;
         loop {
             tokio::select! {
+                Some(()) = close_rx.recv() => {
+                    // poll_close 会持续写出关闭前排队的帧，而不是直接丢弃 socket。
+                    let _ = poll_fn(|cx| conn.poll_close(cx)).await;
+                    break;
+                }
                 Some(tx) = open_rx.recv() => {
                     let res = poll_fn(|cx| conn.poll_new_outbound(cx))
                         .await
@@ -184,7 +190,7 @@ where
         }
     });
 
-    (inbound_rx, open_tx, task)
+    (inbound_rx, open_tx, close_tx, task)
 }
 
 // ================================================================
@@ -194,7 +200,8 @@ where
 pub struct YamuxServerConnection {
     inbound_rx: mpsc::Receiver<LinkerResult<YamuxStream>>,
     open_tx: mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>>,
-    task: tokio::task::JoinHandle<()>,
+    close_tx: mpsc::Sender<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl YamuxServerConnection {
@@ -203,8 +210,8 @@ impl YamuxServerConnection {
         S: TokioAsyncRead + TokioAsyncWrite + Unpin + Send + 'static,
     {
         let yamux_conn = Connection::new(TokioIo::new(stream), default_config(), Mode::Server);
-        let (inbound_rx, open_tx, task) = spawn_driver(yamux_conn);
-        YamuxServerConnection { inbound_rx, open_tx, task }
+        let (inbound_rx, open_tx, close_tx, task) = spawn_driver(yamux_conn);
+        YamuxServerConnection { inbound_rx, open_tx, close_tx, task: Some(task) }
     }
 
     pub fn open_tx(&self) -> mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>> {
@@ -228,15 +235,30 @@ impl YamuxServerConnection {
         Ok(stream)
     }
 
-    pub async fn close(self) {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.task).await;
+    pub async fn close(mut self) {
+        let _ = self.close_tx.send(()).await;
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+impl Drop for YamuxServerConnection {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
 pub struct YamuxClientConnection {
     inbound_rx: mpsc::Receiver<LinkerResult<YamuxStream>>,
     open_tx: mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>>,
-    task: tokio::task::JoinHandle<()>,
+    close_tx: mpsc::Sender<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl YamuxClientConnection {
@@ -245,8 +267,8 @@ impl YamuxClientConnection {
         S: TokioAsyncRead + TokioAsyncWrite + Unpin + Send + 'static,
     {
         let yamux_conn = Connection::new(TokioIo::new(stream), default_config(), Mode::Client);
-        let (inbound_rx, open_tx, task) = spawn_driver(yamux_conn);
-        YamuxClientConnection { inbound_rx, open_tx, task }
+        let (inbound_rx, open_tx, close_tx, task) = spawn_driver(yamux_conn);
+        YamuxClientConnection { inbound_rx, open_tx, close_tx, task: Some(task) }
     }
 
     pub fn open_tx(&self) -> mpsc::Sender<tokio::sync::oneshot::Sender<OpenResponse>> {
@@ -270,8 +292,22 @@ impl YamuxClientConnection {
         Ok(stream)
     }
 
-    pub async fn close(self) {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.task).await;
+    pub async fn close(mut self) {
+        let _ = self.close_tx.send(()).await;
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+impl Drop for YamuxClientConnection {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -328,5 +364,118 @@ mod tests {
         let n =
             tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf[..n], b"HELLO");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_drop_server_closes_underlying_stream() {
+        let (server_io, mut peer) = tokio::io::duplex(1024);
+        let server = YamuxServerConnection::new(server_io);
+        drop(server);
+
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf))
+            .await
+            .expect("dropping server should close the driver")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_client_close_shuts_down_underlying_stream() {
+        // close() 走 poll_close 驱动，既不能一直挂住，也必须真正关掉底层流
+        let (client_io, mut peer) = tokio::io::duplex(4096);
+        let client = YamuxClientConnection::new(client_io);
+        tokio::time::timeout(Duration::from_secs(3), client.close())
+            .await
+            .expect("close should finish instead of hanging");
+
+        // 底层流应先收到 GoAway 帧（说明走了 graceful close），再到达 EOF
+        let mut received = Vec::new();
+        let read = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received),
+        )
+        .await
+        .expect("underlying stream should reach EOF after close")
+        .unwrap();
+        assert!(read > 0, "close 必须刷出 GoAway 后再关闭，而不是直接丢弃连接");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_drop_client_closes_underlying_stream() {
+        let (client_io, mut peer) = tokio::io::duplex(1024);
+        let client = YamuxClientConnection::new(client_io);
+        drop(client);
+
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf))
+            .await
+            .expect("dropping client should close the driver")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+}
+
+#[cfg(test)]
+mod drop_reopen_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// XTCP 回退 relay 的真实模式：
+    /// server 在 s1 上完成一次往返 → drop s1（客户端仍持有 s1）→ 再开 s2 并完成往返。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reopen_after_drop_while_peer_holds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut client = YamuxClientConnection::new(stream);
+            let mut keep = Vec::new();
+            for round in 0..2 {
+                let mut s = match client.accept_stream().await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[client] accept round {round} failed: {e}");
+                        return;
+                    }
+                };
+                let mut buf = [0u8; 5];
+                if let Err(e) = s.read_exact(&mut buf).await {
+                    eprintln!("[client] read round {round} failed: {e}");
+                    return;
+                }
+                eprintln!("[client] round {round} read {:?}", buf);
+                let _ = s.write_all(&buf).await;
+                let _ = s.flush().await;
+                // 保持流存活（模拟 owner 侧还在等后续消息）
+                keep.push(s);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            eprintln!("[client] keep alive = {}", keep.len());
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server = YamuxServerConnection::new(tcp);
+        for round in 0..2u8 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            server.open_tx().send(tx).await.unwrap();
+            let mut s = rx.await.unwrap().unwrap();
+            let payload = [b'A' + round; 5];
+            s.write_all(&payload).await.unwrap();
+            s.flush().await.unwrap();
+            let mut buf = [0u8; 5];
+            tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("round {round} read timed out"))
+                .unwrap_or_else(|e| panic!("round {round} read failed: {e}"));
+            assert_eq!(buf, payload);
+            drop(s);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        client_task.abort();
     }
 }

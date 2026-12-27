@@ -14,5 +14,12 @@ pub mod names {
     pub const HANDSHAKE_ERRORS_TOTAL: &str = "linkerd_handshake_errors_total";
     pub const RECONNECT_ATTEMPTS_TOTAL: &str = "linkerd_reconnect_attempts_total";
     pub const RECONNECT_SUCCESS_TOTAL: &str = "linkerd_reconnect_success_total";
-    pub const REPLAY_BYTES_TOTAL: &str = "linkerd_relay_bytes_total";
+    pub const RELAY_BYTES_TOTAL: &str = "linkerd_relay_bytes_total";
+    /// XTCP 打洞成功 / 失败次数
+    pub const XTCP_P2P_SUCCESS_TOTAL: &str = "linkerd_xtcp_p2p_success_total";
+    pub const XTCP_P2P_FAILURE_TOTAL: &str = "linkerd_xtcp_p2p_failure_total";
+    /// SOCKS 出站被策略拒绝的次数
+    pub const SOCKS_EGRESS_DENIED_TOTAL: &str = "linkerd_socks_egress_denied_total";
+    /// 会话因空闲超时被回收的次数
+    pub const SESSION_IDLE_TIMEOUT_TOTAL: &str = "linkerd_session_idle_timeout_total";
 }

@@ -4,15 +4,34 @@
 [common]
 bind_addr = "0.0.0.0"
 bind_port = 7000
-# bind_udp_port = 7001     # XTCP 需要 UDP 端口
+# UDP 隧道端口（transport = "udp" 且希望与 bind_port 不同号时才填；
+# XTCP 的 P2P 打洞不使用这个端口，客户端会自己 bind 临时端口）
+# bind_udp_port = 7001
 
-# 认证（可选）
+# HTTP 代理共享的 ingress 端口（所有 http proxy 按 Host 路由）
+# http_ingress_port = 8080
+
+# 认证（可选；不配 token 等于任何客户端都能接入，仅限可信网络）
 # token = "${LINKER_TOKEN}"
 
 # TLS（可选）
 # tls_only = false
 # cert_file = "/etc/linkerd/cert.pem"
 # key_file = "/etc/linkerd/key.pem"
+# mTLS（双向认证）：必须同时开 tls_only 并给 ca_file
+# mtls_enable = false
+# ca_file = "/etc/linkerd/ca.pem"
+
+# 会话空闲超时（秒）：超过这个时间没有心跳/控制消息就回收会话
+# session_idle_timeout_secs = 90
+
+# SOCKS 出站策略：默认拒绝回环/私网/链路本地/组播目标
+# socks_deny_private = true
+# socks_allowed_cidrs = ["10.0.0.0/8", "192.168.1.0/24"]
+
+# 单个 UDP proxy 的并发会话上限（防伪造源地址放大）
+# udp_session_limit = 1024
+# udp_session_idle_secs = 60
 
 # 隧道传输方式（默认 tcp，行为与旧版本一致）
 # 跨境/高丢包链路可改 udp；TCP 端口仍会监听以便 client 回退

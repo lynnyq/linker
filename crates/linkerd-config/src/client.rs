@@ -60,6 +60,27 @@ fn default_server_port() -> u16 {
     7000
 }
 
+/// STCP / XTCP 的角色
+///
+/// - `Server`（默认）：本端持有后端服务，把 `local_ip:local_port` 作为后端地址注册给服务端
+/// - `Visitor`：本端是访问方，在 `local_ip:local_port` 起本地监听，把连接穿透到 owner 的后端
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyRole {
+    #[default]
+    Server,
+    Visitor,
+}
+
+impl ProxyRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProxyRole::Server => "server",
+            ProxyRole::Visitor => "visitor",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ProxyItem {
     pub name: String,
@@ -74,14 +95,27 @@ pub struct ProxyItem {
     pub custom_domains: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_key: Option<String>,
+    /// SOCKS 认证用户名（可选；密码复用 `secret_key`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     /// 该 proxy 单独指定传输方式（可选，覆盖 `[common] transport`）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportMode>,
+    /// STCP / XTCP 的角色（其它类型忽略）
+    #[serde(default, skip_serializing_if = "is_server_role")]
+    pub role: ProxyRole,
+}
+
+fn is_server_role(role: &ProxyRole) -> bool {
+    *role == ProxyRole::Server
 }
 
 fn default_local_ip() -> String {
     "127.0.0.1".into()
 }
+
+/// 支持的 proxy 类型（与 server 端注册分发一致）
+pub const PROXY_TYPES: [&str; 6] = ["tcp", "udp", "http", "stcp", "xtcp", "socks"];
 
 impl ClientConfig {
     pub fn from_file(path: &str) -> LinkerResult<Self> {
@@ -104,15 +138,88 @@ impl ClientConfig {
         if self.common.transport == TransportMode::Udp {
             self.transport.udp.validate()?;
         }
+
+        // ---- TLS 组合 ----
+        match (&self.common.cert_file, &self.common.key_file) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(LinkerError::Config(
+                    "cert_file and key_file must be configured together".into(),
+                ));
+            }
+            (Some(_), Some(_)) if !self.common.tls_enable => {
+                return Err(LinkerError::Config(
+                    "cert_file/key_file (mTLS) requires tls_enable = true".into(),
+                ));
+            }
+            _ => {}
+        }
+        // insecure = true 时 ca_file 会被忽略（跳过一切证书校验），这是有意为之的覆盖面选择
+
+        let mut seen = std::collections::HashSet::new();
         for proxy in &self.proxies {
             if proxy.name.is_empty() {
                 return Err(LinkerError::Config("proxy name must not be empty".into()));
             }
-            if proxy.proxy_type.is_empty() {
-                return Err(LinkerError::Config(format!("proxy '{}' missing type", proxy.name)));
+            if !seen.insert(proxy.name.as_str()) {
+                return Err(LinkerError::Config(format!("duplicate proxy name '{}'", proxy.name)));
+            }
+            let ptype = proxy.proxy_type.to_lowercase();
+            if !PROXY_TYPES.contains(&ptype.as_str()) {
+                return Err(LinkerError::Config(format!(
+                    "proxy '{}': unknown type '{}' (expected one of {:?})",
+                    proxy.name, proxy.proxy_type, PROXY_TYPES
+                )));
+            }
+            if proxy.local_port == 0 {
+                return Err(LinkerError::Config(format!(
+                    "proxy '{}': local_port must not be 0",
+                    proxy.name
+                )));
+            }
+            if let Some(rp) = proxy.remote_port {
+                if rp == 0 {
+                    return Err(LinkerError::Config(format!(
+                        "proxy '{}': remote_port must not be 0",
+                        proxy.name
+                    )));
+                }
             }
             if proxy.transport == Some(TransportMode::Udp) {
                 self.transport.udp.validate()?;
+            }
+            match ptype.as_str() {
+                "http" => {
+                    if proxy.custom_domains.is_empty() {
+                        return Err(LinkerError::Config(format!(
+                            "proxy '{}': http proxy requires custom_domains",
+                            proxy.name
+                        )));
+                    }
+                }
+                "stcp" | "xtcp" => {
+                    if proxy.secret_key.as_deref().unwrap_or("").is_empty() {
+                        return Err(LinkerError::Config(format!(
+                            "proxy '{}': {} proxy requires secret_key",
+                            proxy.name, ptype
+                        )));
+                    }
+                }
+                "socks" => {
+                    if proxy.username.is_some() && proxy.secret_key.is_none() {
+                        return Err(LinkerError::Config(format!(
+                            "proxy '{}': socks username requires secret_key as password",
+                            proxy.name
+                        )));
+                    }
+                }
+                _ => {
+                    if proxy.role == ProxyRole::Visitor {
+                        return Err(LinkerError::Config(format!(
+                            "proxy '{}': role = \"visitor\" only applies to stcp/xtcp",
+                            proxy.name
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -226,7 +333,9 @@ gain = 1.5
                 remote_port: Some(6000),
                 custom_domains: Vec::new(),
                 secret_key: None,
+                username: None,
                 transport: None,
+                role: ProxyRole::Server,
             }],
         };
         let text = cfg.to_toml().expect("serialize minimal");

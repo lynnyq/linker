@@ -266,7 +266,9 @@ mod tests {
                 remote_port: Some(6000),
                 custom_domains: Vec::new(),
                 secret_key: None,
+                username: None,
                 transport: None,
+                role: linkerd_config::client::ProxyRole::Server,
             }],
         }
     }

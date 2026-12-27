@@ -17,8 +17,10 @@ linkerd-protocol = { path = "../linkerd-protocol" }
 linkerd-yamux = { path = "../linkerd-yamux" }
 linkerd-transport-udp = { path = "../linkerd-transport-udp" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
+linkerd-proxy-udp = { path = "../linkerd-proxy-udp" }
 linkerd-proxy-http = { path = "../linkerd-proxy-http" }
 linkerd-proxy-xtcp = { path = "../linkerd-proxy-xtcp" }
+linkerd-proxy-stcp = { path = "../linkerd-proxy-stcp" }
 linkerd-proxy-socks = { path = "../linkerd-proxy-socks" }
 linkerd-dashboard = { path = "../linkerd-dashboard" }
 tokio = { workspace = true }
@@ -28,6 +30,8 @@ metrics = { workspace = true }
 anyhow = { workspace = true }
 yamux = "0.13"
 serde_json = { workspace = true }
+socket2 = { workspace = true }
+rand = { workspace = true }
 
 [features]
 default = []

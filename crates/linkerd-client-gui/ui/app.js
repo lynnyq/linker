@@ -7,7 +7,7 @@ const listen = window.__TAURI__.event.listen;
 const THEME_KEY = "linker.theme"; // 仅缓存首帧，真实来源是 settings.json
 const LEVEL_RANK = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
 const PROXY_TYPES = ["tcp", "http", "udp", "stcp", "xtcp", "socks"];
-const SECRET_TYPES = ["stcp", "xtcp", "socks"];
+const SECRET_TYPES = ["stcp", "xtcp"]; // secret_key 必填；socks 允许留空（免认证）
 const REMOTE_PORT_TYPES = ["tcp", "udp"];
 
 const state = {
@@ -254,12 +254,13 @@ function onTraffic(sample) {
   drawTrafficChart();
 }
 
-/// 手写 canvas 折线图：两条线固定 120 槽，颜色取自主题变量
+/// 手写 canvas 折线图：两条线固定 120 槽，颜色取自主题变量；
+/// 每条曲线带同色面积渐变，末尾点标记当前值。
 function drawTrafficChart() {
   const canvas = $("traffic-chart");
   if (!canvas) return;
   const width = Math.max(240, canvas.getBoundingClientRect().width);
-  const height = 140;
+  const height = 168;
   const dpr = window.devicePixelRatio || 1;
   if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
     canvas.width = Math.round(width * dpr);
@@ -270,15 +271,23 @@ function drawTrafficChart() {
   ctx.clearRect(0, 0, width, height);
 
   const styles = getComputedStyle(document.documentElement);
-  const border = styles.getPropertyValue("--border").trim() || "#2a3350";
-  const colorIn = styles.getPropertyValue("--ok").trim() || "#22c55e";
-  const colorOut = styles.getPropertyValue("--accent").trim() || "#6c8cff";
+  const border = styles.getPropertyValue("--border").trim() || "rgba(255,255,255,0.08)";
+  const colorIn =
+    styles.getPropertyValue("--chart-in").trim() ||
+    styles.getPropertyValue("--ok").trim() ||
+    "#22d3ee";
+  const colorOut =
+    styles.getPropertyValue("--chart-out").trim() ||
+    styles.getPropertyValue("--accent").trim() ||
+    "#a78bfa";
+  const padY = 10;
 
+  // 网格线
   ctx.strokeStyle = border;
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let i = 0; i <= 4; i += 1) {
-    const y = 8 + ((height - 16) * i) / 4;
+    const y = padY + ((height - padY * 2) * i) / 4;
     ctx.moveTo(0, y);
     ctx.lineTo(width, y);
   }
@@ -289,20 +298,58 @@ function drawTrafficChart() {
   const peak = Math.max(1024, ...data.map((s) => Math.max(s.inRate, s.outRate)));
   const stepX = (width - 2) / (TRAFFIC_POINTS - 1);
   const start = TRAFFIC_POINTS - data.length;
-  const line = (key, color) => {
+  const points = data.map((s, i) => ({
+    x: 1 + (start + i) * stepX,
+    inY: height - padY - (s.inRate / peak) * (height - padY * 2),
+    outY: height - padY - (s.outRate / peak) * (height - padY * 2),
+  }));
+
+  const series = (yKey, color) => {
+    // 面积渐变
+    const grad = ctx.createLinearGradient(0, padY, 0, height - padY);
+    grad.addColorStop(0, color);
+    grad.addColorStop(1, "transparent");
     ctx.beginPath();
-    data.forEach((s, i) => {
-      const x = 1 + (start + i) * stepX;
-      const y = height - 8 - (s[key] / peak) * (height - 16);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+    ctx.moveTo(points[0].x, height - padY);
+    points.forEach((p) => ctx.lineTo(p.x, p[yKey]));
+    ctx.lineTo(points[points.length - 1].x, height - padY);
+    ctx.closePath();
+    ctx.globalAlpha = 0.2;
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // 折线（带霓虹辉光）
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p[yKey]) : ctx.lineTo(p.x, p[yKey])));
     ctx.strokeStyle = color;
-    ctx.lineWidth = 1.8;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 12;
     ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = "transparent";
+
+    // 当前值圆点
+    const last = points[points.length - 1];
+    ctx.beginPath();
+    ctx.arc(last.x, last[yKey], 3, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 14;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = "transparent";
+    ctx.beginPath();
+    ctx.arc(last.x, last[yKey], 6, 0, Math.PI * 2);
+    ctx.globalAlpha = 0.18;
+    ctx.fill();
+    ctx.globalAlpha = 1;
   };
-  line("inRate", colorIn);
-  line("outRate", colorOut);
+  series("inY", colorIn);
+  series("outY", colorOut);
 }
 
 // ---------- 配置档列表 ----------
@@ -311,11 +358,16 @@ function currentMeta() {
   return state.profiles.find((p) => p.id === state.currentProfile) || null;
 }
 
+/// 列表里显示用户指定的名称
+function profileLabel(meta) {
+  return (meta.name || "").trim() || "未命名";
+}
+
 function renderProfiles() {
   const select = $("profile-select");
   select.innerHTML = state.profiles.length
     ? state.profiles
-        .map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
+        .map((p) => `<option value="${esc(p.id)}">${esc(profileLabel(p))}</option>`)
         .join("")
     : `<option value="">未选择配置</option>`;
   select.value = state.currentProfile || "";
@@ -329,7 +381,11 @@ function renderProfiles() {
     tbody.innerHTML = state.profiles
       .map(
         (p) => `<tr>
-          <td>${p.id === state.currentProfile ? "<strong>" + esc(p.name) + "</strong>" : esc(p.name)}</td>
+          <td>${
+            p.id === state.currentProfile
+              ? "<strong>" + esc(profileLabel(p)) + "</strong>"
+              : esc(profileLabel(p))
+          }</td>
           <td class="muted">${formatDate(p.lastUsed)}</td>
           <td class="actions">
             <button class="secondary" data-act="use" data-id="${esc(p.id)}" type="button">切换</button>
@@ -438,7 +494,9 @@ function blankProxy() {
     remote_port: null,
     custom_domains: [],
     secret_key: null,
+    username: null,
     transport: null,
+    role: "server",
   };
 }
 
@@ -488,11 +546,20 @@ function serverFormHtml() {
       <div class="field"><label>client_id</label>
         <input type="text" id="f-client-id" value="${esc(c.client_id || "")}" /></div>
       <div class="field"><label>CA 文件</label>
-        <input type="text" id="f-ca-file" value="${esc(c.ca_file || "")}" /></div>
+        <div class="path-row">
+          <input type="text" id="f-ca-file" value="${esc(c.ca_file || "")}" />
+          <button class="secondary" type="button" data-pick="ca">选择…</button>
+        </div></div>
       <div class="field"><label>客户端证书</label>
-        <input type="text" id="f-cert-file" value="${esc(c.cert_file || "")}" /></div>
+        <div class="path-row">
+          <input type="text" id="f-cert-file" value="${esc(c.cert_file || "")}" />
+          <button class="secondary" type="button" data-pick="cert">选择…</button>
+        </div></div>
       <div class="field"><label>客户端私钥</label>
-        <input type="text" id="f-key-file" value="${esc(c.key_file || "")}" /></div>
+        <div class="path-row">
+          <input type="text" id="f-key-file" value="${esc(c.key_file || "")}" />
+          <button class="secondary" type="button" data-pick="key">选择…</button>
+        </div></div>
       <div class="field"><label>UDP 端口</label>
         <input type="number" id="f-udp-port" min="1" max="65535" value="${c.udp_port ?? ""}"
                placeholder="默认同服务器端口" /></div>
@@ -522,10 +589,28 @@ function proxyCardHtml(p, index) {
           <input type="text" data-field="custom_domains" value="${esc((p.custom_domains || []).join(", "))}"
                  placeholder="多个域名用英文逗号分隔" /></div>`
       : "";
-  const secretField = SECRET_TYPES.includes(p.type)
-    ? `<div class="field wide"><label>secret_key</label>
+  const secretLabel = SECRET_TYPES.includes(p.type)
+    ? "secret_key（必填）"
+    : p.type === "socks"
+      ? "secret_key（可选，作为 SOCKS 密码；留空即免认证）"
+      : null;
+  const secretField = secretLabel
+    ? `<div class="field wide"><label>${secretLabel}</label>
         <input type="text" data-field="secret_key" value="${esc(p.secret_key || "")}" /></div>`
     : "";
+  // STCP / XTCP 需要区分 owner(server) 与 visitor
+  const roleField = SECRET_TYPES.includes(p.type)
+    ? `<div class="field"><label>角色</label>
+        <select data-field="role">
+          <option value="server" ${(p.role || "server") === "server" ? "selected" : ""}>server（持有后端）</option>
+          <option value="visitor" ${p.role === "visitor" ? "selected" : ""}>visitor（本地监听）</option>
+        </select></div>`
+    : "";
+  const userField =
+    p.type === "socks"
+      ? `<div class="field"><label>用户名（可选）</label>
+        <input type="text" data-field="username" value="${esc(p.username || "")}" /></div>`
+      : "";
 
   return `<div class="proxy-card" data-index="${index}">
     <div class="proxy-head">
@@ -544,6 +629,8 @@ function proxyCardHtml(p, index) {
       ${remoteField}
       ${domainField}
       ${secretField}
+      ${userField}
+      ${roleField}
       <div class="field"><label>传输</label>
         <select data-field="transport">${transportOptions}</select></div>
     </div>
@@ -670,7 +757,11 @@ function collect() {
             .filter(Boolean)
         : [];
       const secret = get("secret_key");
-      next.secret_key = secret ? secret.value.trim() : null;
+      next.secret_key = secret ? secret.value.trim() || null : null;
+      const user = get("username");
+      next.username = user ? user.value.trim() || null : null;
+      const role = get("role");
+      next.role = role ? role.value : "server";
       return next;
     });
   }
@@ -719,7 +810,9 @@ function normalize(cfg) {
       remote_port: p.remote_port || null,
       custom_domains: (p.custom_domains || []).filter(Boolean),
       secret_key: text(p.secret_key),
+      username: text(p.username),
       transport: p.transport || null,
+      role: SECRET_TYPES.includes(p.type) ? p.role || "server" : "server",
     })),
   };
   if (out.common.transport === "tcp") out.common.udp_port = null;
@@ -938,12 +1031,37 @@ function renderCurrentModal() {
   else if (editor.mode === "edit") renderEditor();
 }
 
+// ---------- 证书 ----------
+
+const CERT_INPUTS = { ca: "f-ca-file", cert: "f-cert-file", key: "f-key-file" };
+
+/// 选文件后复制进配置目录：配置里只存副本路径，源文件删了也不影响
+async function pickCert(kind) {
+  const inputId = CERT_INPUTS[kind];
+  if (!inputId) return;
+  try {
+    const picked = await window.__TAURI__.dialog.open({
+      title: "选择证书文件",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "证书", extensions: ["pem", "crt", "cer", "key"] }],
+    });
+    const source = Array.isArray(picked) ? picked[0] : picked;
+    if (!source) return;
+    const stored = await invoke("import_cert_file", { source });
+    $(inputId).value = stored;
+    setEditorHint(`已复制到 ${stored}`, "ok");
+  } catch (err) {
+    setEditorHint(String(err), "err");
+  }
+}
+
 // ---------- 导入导出 ----------
 
 async function importProfile() {
   const path = $("io-path").value.trim();
   if (!path) {
-    showIoError("请先填写要导入的 client.toml 绝对路径");
+    showIoError("请先填写要导入的 client.toml 绝对路径，或点「导入配置文件…」选择");
     return;
   }
   try {
@@ -952,6 +1070,24 @@ async function importProfile() {
     await invoke("select_profile", { id: meta.id });
     showIoError("");
     await refreshProfiles();
+  } catch (err) {
+    showIoError(String(err));
+  }
+}
+
+/// 选文件后直接导入，省去手抄绝对路径
+async function pickImportProfile() {
+  try {
+    const picked = await window.__TAURI__.dialog.open({
+      title: "选择 client.toml",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "配置文件", extensions: ["toml"] }],
+    });
+    const path = Array.isArray(picked) ? picked[0] : picked;
+    if (!path) return;
+    $("io-path").value = path;
+    await importProfile();
   } catch (err) {
     showIoError(String(err));
   }
@@ -1127,7 +1263,14 @@ function bindEvents() {
   });
 
   $("btn-import").addEventListener("click", importProfile);
+  $("btn-import-pick").addEventListener("click", pickImportProfile);
   $("btn-export").addEventListener("click", exportProfile);
+
+  // 证书的「选择…」按钮在动态渲染的表单里，走事件委托
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-pick]");
+    if (btn) pickCert(btn.dataset.pick);
+  });
 
   // 向导
   $("wizard-close").addEventListener("click", closeModals);

@@ -91,8 +91,23 @@ where
 
     // 用独立作用域包住 copies，保证 copy future 在这里 drop，
     // 释放 a_write / b_write 的可变借用后才能做 shutdown。
-    let (ab_res, ba_res) = {
-        let copies = async { tokio::join!(ab, ba) };
+    let relay_res: std::io::Result<(u64, u64)> = {
+        let copies = async {
+            tokio::pin!(ab, ba);
+            tokio::select! {
+                ab_res = &mut ab => {
+                    let ab_bytes = ab_res?;
+                    // 正常 EOF 只关闭一个方向，继续转发反方向的剩余数据。
+                    let ba_bytes = ba.await?;
+                    Ok((ab_bytes, ba_bytes))
+                }
+                ba_res = &mut ba => {
+                    let ba_bytes = ba_res?;
+                    let ab_bytes = ab.await?;
+                    Ok((ab_bytes, ba_bytes))
+                }
+            }
+        };
         tokio::pin!(copies);
         match &dashboard {
             Some(d) => {
@@ -128,8 +143,7 @@ where
         .await;
     }
 
-    let ab = ab_res?;
-    let ba = ba_res?;
+    let (ab, ba) = relay_res?;
 
     // 兜底 shutdown 两端写端（正常情况下对端已 EOF）
     if let Err(e) = a_write.shutdown().await {
@@ -140,7 +154,7 @@ where
     }
 
     // Prometheus metrics 打点
-    metrics::counter!(linkerd_core::metrics::names::REPLAY_BYTES_TOTAL).increment(ab + ba);
+    metrics::counter!(linkerd_core::metrics::names::RELAY_BYTES_TOTAL).increment(ab + ba);
 
     Ok((ab, ba))
 }
@@ -201,4 +215,52 @@ where
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    struct ReadError;
+
+    impl AsyncRead for ReadError {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")))
+        }
+    }
+
+    impl AsyncWrite for ReadError {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_relay_returns_immediately_when_one_direction_fails() {
+        let (idle_stream, _peer) = tokio::io::duplex(64);
+        let result =
+            tokio::time::timeout(Duration::from_millis(250), relay(ReadError, idle_stream))
+                .await
+                .expect("a failed direction must not wait for the idle direction");
+        assert!(result.is_err());
+    }
 }

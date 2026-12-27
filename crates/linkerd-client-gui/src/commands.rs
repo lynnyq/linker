@@ -168,6 +168,17 @@ pub async fn validate_profile(config: ClientConfig) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())
 }
 
+/// 把用户选中的证书复制进配置目录，返回落库后的绝对路径
+#[tauri::command]
+pub async fn import_cert_file(
+    state: State<'_, AppState>,
+    source: String,
+) -> Result<String, String> {
+    let dest = crate::certs::store(&state.config_dir, std::path::Path::new(&source))?;
+    tracing::info!(from = %source, to = %dest.display(), "证书已复制进配置目录");
+    Ok(dest.display().to_string())
+}
+
 // ---- 校验与探测 ----
 
 #[derive(Serialize)]

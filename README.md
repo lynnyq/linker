@@ -5,7 +5,7 @@
 [![Tokio](https://img.shields.io/badge/tokio-1.x-pink.svg)](https://tokio.rs)
 
 用 Rust 开发的高性能内网穿透工具，对标 frp（fast reverse proxy）。
-单条物理 TCP 连接承载 yamux 多路复用 + Protobuf 信令，支持 TCP / UDP / HTTP / HTTPS / STCP / XTCP 六种代理类型。
+单条 TCP 或可靠 UDP 隧道连接承载 yamux 多路复用 + Protobuf 信令，支持 TCP / UDP / HTTP / STCP / XTCP / SOCKS5 六种代理类型。
 
 ---
 
@@ -14,19 +14,20 @@
 | 代理类型 | 说明 |
 |---|---|
 | **TCP** | 将内网 TCP 服务暴露到公网指定端口（如 SSH、数据库） |
-| **UDP** | 内网 UDP 服务穿透 |
-| **HTTP / HTTPS** | 基于 Host 头的 vhost 路由，支持自定义域名 |
-| **STCP** | Secret TCP — 知道 secret_key 的客户端才能访问 |
-| **XTCP** | P2P 点对点 NAT 穿透，失败时回退服务器中继 |
+| **UDP** | 内网 UDP 服务穿透（按来源地址建会话，有上限与空闲回收） |
+| **HTTP** | 基于明文 HTTP Host 头的 vhost 路由，支持自定义域名；HTTPS 可前置 TLS 终止，或改用 TCP 代理 |
+| **STCP** | Secret TCP — 知道 secret_key 的客户端才能访问，`role = "visitor"` 起本地监听 |
+| **XTCP** | 先 UDP 打洞（P2P），失败才回退 STCP relay，`role = "visitor"` 起本地监听 |
+| **SOCKS5** | client 本地监听，server 出站；默认拒绝回环/私网目标，支持 CIDR 白名单 |
 
 **其他能力：**
 
 - 单连接 yamux 多路复用，节省连接数
-- 可插拔 TLS / mTLS（rustls）
+- 可插拔 TLS / mTLS（rustls，mTLS 真正校验客户端证书）
 - Token 认证 + 可选 mTLS 双向证书
-- 指数退避断线重连
+- 指数退避断线重连 + 心跳超时检测
 - Prometheus metrics + 结构化 tracing 日志
-- Web Dashboard（可选，HTTP Basic Auth）
+- Web Dashboard（可选，HTTP Basic Auth，常量时间比较凭证）
 - 模块化 crate 结构，新增代理 = 加 crate + 注册
 
 ---
@@ -95,8 +96,8 @@ bind_addr = "0.0.0.0"
 bind_port = 7000
 token = "your-secret-token"
 
-# 可选 TLS
-# tls_only = false
+# 可选 TLS（启用时把 tls_only 改为 true，并同时配置 cert_file/key_file）
+# tls_only = true
 # cert_file = "/etc/linkerd/cert.pem"
 # key_file  = "/etc/linkerd/key.pem"
 
@@ -142,6 +143,7 @@ custom_domains = ["www.example.com"]
 [[proxies]]
 name = "secret-db"
 type = "stcp"
+role = "server"          # owner；visitor 端改为 role = "visitor" 并配置本地监听端口
 local_ip = "127.0.0.1"
 local_port = 5432
 secret_key = "my-stcp-key"
@@ -168,15 +170,19 @@ linker/
 │   ├── linkerd-protocol/       # Protobuf 编解码
 │   ├── linkerd-config/         # TOML 配置解析
 │   ├── linkerd-yamux/          # yamux 多路复用封装
+│   ├── linkerd-transport-udp/  # 可靠 UDP 隧道传输
 │   ├── linkerd-server/         # 服务端二进制
 │   ├── linkerd-client/         # 客户端二进制
-│   ├── linkerd-proxy-tcp/      # TCP 代理
-│   ├── linkerd-proxy-udp/      # UDP 代理
-│   ├── linkerd-proxy-http/     # HTTP/HTTPS 代理
-│   ├── linkerd-proxy-stcp/     # STCP 秘密 TCP
-│   ├── linkerd-proxy-xtcp/     # XTCP P2P 穿透
+│   ├── linkerd-client-gui/     # Tauri 桌面客户端
+│   ├── linkerd-proxy-tcp/      # TCP 代理与通用 relay
+│   ├── linkerd-proxy-udp/      # UDP datagram 转发
+│   ├── linkerd-proxy-http/     # HTTP Host 路由与 ingress
+│   ├── linkerd-proxy-stcp/     # STCP 参数校验
+│   ├── linkerd-proxy-xtcp/     # XTCP STUN 与打洞原语
+│   ├── linkerd-proxy-socks/    # SOCKS5 出站代理
 │   └── linkerd-dashboard/      # Dashboard (axum)
 └── docs/
+    ├── USAGE.md                # 用户使用指南
     ├── DESIGN.md               # 设计文档
     ├── DEVELOPMENT.md          # 开发手册
     ├── BUILD.md                # 编译配置文档
@@ -191,7 +197,7 @@ linkerd-core  ←── 所有 crate 都依赖
     ↑
 linkerd-protocol  linkerd-config  linkerd-yamux
     ↑               ↑                ↑
-    └──── linkerd-proxy-* ───────────┘ （五种代理各自独立 crate）
+    └──── linkerd-proxy-* ───────────┘ （TCP/UDP/HTTP/STCP/XTCP/SOCKS5）
                    ↑
            linkerd-server  /  linkerd-client
                    ↑
@@ -234,6 +240,7 @@ Options:
 
 | 文档 | 说明 |
 |---|---|
+| [USAGE.md](docs/USAGE.md) | 用户使用指南：配置字段、六类代理、TLS、双 transport、Dashboard 与排障 |
 | [DESIGN.md](docs/DESIGN.md) | 整体架构、协议设计、yamux 模型、模块边界、关键设计决策 |
 | [DEVELOPMENT.md](docs/DEVELOPMENT.md) | 开发环境搭建、工作流、测试、如何新增代理类型 |
 | [BUILD.md](docs/BUILD.md) | Cargo features、release profile、交叉编译、体积优化 |

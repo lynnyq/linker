@@ -54,58 +54,59 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// 返回 (nat_type, external_addr)。
 pub async fn detect_nat_type() -> Result<(NatType, String), XtcpError> {
-    // 尝试多个 STUN server，第一个成功的为准
-    for stun_addr_str in DEFAULT_STUN_SERVERS {
-        if let Ok(addr) = stun_addr_str.parse::<SocketAddr>() {
-            match probe_once(addr).await {
-                Ok(result) => return Ok(result),
-                Err(_) => continue,
-            }
-        }
-    }
-    Ok((NatType::Unknown, String::new()))
+    let bind_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    let socket = UdpSocket::bind(bind_addr).await.map_err(|_| XtcpError::SocketBind)?;
+    stun_on(&socket).await
 }
 
-async fn probe_once(stun_addr: SocketAddr) -> Result<(NatType, String), XtcpError> {
-    let bind_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
-    let socket = match UdpSocket::bind(bind_addr).await {
-        Ok(s) => s,
-        Err(_) => return Err(XtcpError::SocketBind),
-    };
-
+/// 在**已有 socket** 上做 STUN 探测。
+///
+/// XTCP 必须用打洞的那个 socket 做探测：另开 socket 得到的映射端口和打洞端口不同，
+/// 交换出去的公网地址对打洞毫无意义。
+pub async fn stun_on(socket: &UdpSocket) -> Result<(NatType, String), XtcpError> {
     let local_addr = socket.local_addr()?;
-
-    // ---- 第一阶段：请求 external address ----
-    // STUN binding request: 0x0001 (binding request)
     let binding_req = build_stun_binding_request();
-
-    let _ = tokio::time::timeout(TIMEOUT, socket.send_to(&binding_req, stun_addr)).await;
-
     let mut buf = [0u8; 1024];
-    let (n, from) = match tokio::time::timeout(TIMEOUT, socket.recv_from(&mut buf)).await {
-        Ok(Ok(v)) => v,
-        _ => return Ok((NatType::Blocked, String::new())), // 收不到 → UDP blocked
-    };
 
-    if from != stun_addr {
-        return Ok((NatType::Unknown, String::new()));
+    for stun_addr_str in DEFAULT_STUN_SERVERS {
+        let Ok(stun_addr) = stun_addr_str.parse::<SocketAddr>() else { continue };
+        let _ = tokio::time::timeout(TIMEOUT, socket.send_to(&binding_req, stun_addr)).await;
+
+        // 期间可能收到对端的打洞包（不是 STUN 响应）→ 忽略继续等
+        let mapped = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else { return None };
+                if from != stun_addr {
+                    continue;
+                }
+                if let Some(addr) = parse_stun_mapped_address(&buf[..n]) {
+                    return Some(addr);
+                }
+            }
+        })
+        .await;
+
+        match mapped {
+            Ok(Some(ext_addr)) => {
+                let nat = if ext_addr.ip() == local_addr.ip() {
+                    NatType::Open
+                } else {
+                    // 简化检测：不做双 STUN 对比，按最保守的端口受限处理
+                    NatType::PortRestricted
+                };
+                return Ok((nat, ext_addr.to_string()));
+            }
+            _ => continue,
+        }
     }
+    Ok((NatType::Blocked, String::new()))
+}
 
-    let ext_addr = match parse_stun_mapped_address(&buf[..n]) {
-        Some(a) => a,
-        None => return Ok((NatType::Unknown, String::new())),
-    };
-
-    // ---- 判断 NAT 类型 ----
-    // 如果 external address 和 local address 相同 → Open（无 NAT）
-    if ext_addr.ip() == local_addr.ip() {
-        return Ok((NatType::Open, ext_addr.to_string()));
-    }
-
-    // 简化检测：只分 symmetric vs full cone
-    // 真正的 symmetric/full-cone 区分需要两个 STUN server 对比反射地址
-    // 这里简化：默认返回 PortRestricted（最保守）
-    Ok((NatType::PortRestricted, ext_addr.to_string()))
+/// 打洞包载荷（带 token 便于对端识别，长度固定且远小于 MTU）
+pub fn punch_payload(token: &str) -> Vec<u8> {
+    let mut payload = b"LNKP".to_vec();
+    payload.extend_from_slice(token.as_bytes());
+    payload
 }
 
 // ---- STUN 简化实现（只实现 binding request + mapped address response）----

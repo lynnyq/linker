@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 linkerd-core = { path = "../linkerd-core" }
+linkerd-protocol = { path = "../linkerd-protocol" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 linkerd-yamux = { path = "../linkerd-yamux" }
 tokio = { workspace = true }

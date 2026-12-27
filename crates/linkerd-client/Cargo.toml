@@ -19,6 +19,7 @@ linkerd-transport-udp = { path = "../linkerd-transport-udp" }
 linkerd-proxy-tcp = { path = "../linkerd-proxy-tcp" }
 linkerd-proxy-xtcp = { path = "../linkerd-proxy-xtcp" }
 linkerd-proxy-socks = { path = "../linkerd-proxy-socks" }
+linkerd-proxy-udp = { path = "../linkerd-proxy-udp" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 clap = { workspace = true }
@@ -30,6 +31,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 linkerd-server = { path = "../linkerd-server" }
+linkerd-proxy-http = { path = "../linkerd-proxy-http" }
 yamux = "0.13"
 
 [lints]

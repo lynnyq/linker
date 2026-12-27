@@ -149,6 +149,17 @@ bind_port = 7000
 # 鉴权 token — 所有 client 必须提供相同 token
 token = "your-secret-token"
 
+# HTTP 代理共享入口
+# http_ingress_port = 8080
+# 控制流空闲超时（秒），默认 90
+# session_idle_timeout_secs = 90
+# SOCKS 出站策略与白名单
+# socks_deny_private = true
+# socks_allowed_cidrs = ["10.10.0.0/16"]
+# UDP proxy 会话上限与空闲回收
+# udp_session_limit = 1024
+# udp_session_idle_secs = 60
+
 # ---- TLS ----
 # 开启后强制 client 用 TLS 连接（普通 TCP 拒绝）
 # tls_only = false
@@ -196,14 +207,20 @@ port = 7003
 |---|---|---|---|
 | `bind_addr` | string | `"0.0.0.0"` | 主端口监听地址 |
 | `bind_port` | u16 | `7000` | yamux 控制端口 |
-| `bind_udp_port` | u16 | 无 | UDP 专用入口（可选；不填则复用 `bind_port` 的 UDP 端口） |
+| `bind_udp_port` | u16 | 无 | **隧道** UDP 入口（仅 `transport = "udp"` 时使用；不填则复用 `bind_port`）。XTCP 的 P2P 打洞不使用该端口 |
 | `transport` | string | `"tcp"` | 隧道传输方式：`"tcp"` / `"udp"`，详见第 12 章 |
-| `token` | string | 无 | 鉴权 token，留空则不校验 |
+| `token` | string | 无 | 鉴权 token，留空则不校验（启动时会告警） |
 | `tls_only` | bool | `false` | 为 true 时拒绝普通 TCP 连接 |
-| `cert_file` | string | 无 | TLS/mTLS 必须提供 |
-| `key_file` | string | 无 | TLS/mTLS 必须提供 |
-| `ca_file` | string | 无 | mTLS 时验证 client 的 CA |
-| `mtls_enable` | bool | `false` | 开启双向证书验证 |
+| `cert_file` | string | 无 | TLS/mTLS 必须提供（与 `key_file` 成对） |
+| `key_file` | string | 无 | TLS/mTLS 必须提供（与 `cert_file` 成对） |
+| `ca_file` | string | 无 | mTLS 时验证 client 的 CA（`mtls_enable` 必填） |
+| `mtls_enable` | bool | `false` | 开启双向证书验证（要求 `tls_only = true` + `ca_file`） |
+| `http_ingress_port` | u16 | `8080` | 所有 HTTP 代理共享的 ingress 端口 |
+| `session_idle_timeout_secs` | u64 | `90` | 控制流空闲超时（3 × 心跳），超时回收会话 |
+| `socks_deny_private` | bool | `true` | SOCKS 出站默认拒绝回环/私网/链路本地/组播/保留地址 |
+| `socks_allowed_cidrs` | []string | `[]` | SOCKS 出站白名单（CIDR），命中即放行 |
+| `udp_session_limit` | usize | `1024` | 单个 UDP proxy 并发会话上限 |
+| `udp_session_idle_secs` | u64 | `60` | UDP 会话空闲回收时间 |
 
 ### [dashboard] 字段说明
 
@@ -229,7 +246,7 @@ port = 7003
 |---|---|---|---|
 | 主端口 | 7000 | TCP | client 建 yamux 会话 |
 | 主端口（UDP 传输） | 7000 | UDP | `transport = "udp"` 时同端口号走 UDP，可用 `bind_udp_port` 另指 |
-| HTTP Ingress | 8080 | TCP | HTTP 代理共享入口（硬编码，所有 HTTP proxy 共用） |
+| HTTP Ingress | 8080 | TCP | HTTP 代理共享入口（可用 `http_ingress_port` 修改） |
 | Dashboard | 7002 | HTTP | `/` 首页、`/api/*` 接口 |
 | Metrics | 7003 | HTTP | `/metrics` Prometheus 格式 |
 
@@ -239,8 +256,8 @@ port = 7003
 # ufw
 sudo ufw allow 7000/tcp   # 主端口
 sudo ufw allow 8080/tcp   # HTTP 代理（如果你有 HTTP proxy）
-sudo ufw allow 9002/tcp   # Dashboard（可选）
-sudo ufw allow 9003/tcp   # Metrics（可选）
+sudo ufw allow 7002/tcp   # Dashboard（可选）
+sudo ufw allow 7003/tcp   # Metrics（可选）
 
 # iptables
 sudo iptables -A INPUT -p tcp --dport 7000 -j ACCEPT
@@ -311,6 +328,7 @@ custom_domains = ["api.yourdomain.com"]
 [[proxies]]
 name = "secure-db"
 type = "stcp"
+role = "server"                # owner；visitor 端配置见第 8 章
 local_ip = "127.0.0.1"
 local_port = 5432
 secret_key = "db-connection-secret-abc"
@@ -325,6 +343,7 @@ remote_port = 9000
 [[proxies]]
 name = "p2p-camera"
 type = "xtcp"
+role = "server"                # owner；visitor 端配置见第 9 章
 local_ip = "127.0.0.1"
 local_port = 8081
 secret_key = "camera-secret-key"
@@ -350,13 +369,15 @@ secret_key = "camera-secret-key"
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `name` | string | ✅ | 代理唯一名称 |
+| `name` | string | ✅ | 代理唯一名称（同配置内不可重复） |
 | `type` | string | ✅ | `"tcp"` / `"http"` / `"udp"` / `"stcp"` / `"xtcp"` / `"socks"` |
-| `local_ip` | string | ✅ | 本地 backend 地址，默认 `"127.0.0.1"` |
-| `local_port` | u16 | ✅ | 本地 backend 端口 |
+| `role` | string | 可选 | 仅 `stcp` / `xtcp`：`"server"`（默认，持有后端）或 `"visitor"`（本地监听） |
+| `local_ip` | string | ✅ | owner 为 backend 地址；visitor（stcp/xtcp）与 socks 为本地监听地址 |
+| `local_port` | u16 | ✅ | 对应上一条语义，不能为 0 |
 | `remote_port` | u16 | 可选 | server 上监听的端口（TCP/UDP） |
 | `custom_domains` | []string | HTTP 必填 | Host 域名列表 |
-| `secret_key` | string | STCP/XTCP 必填 | 匹配 visitor 的密钥 |
+| `secret_key` | string | STCP/XTCP 必填 | 匹配 visitor 的密钥；socks 里作为密码 |
+| `username` | string | 可选 | 仅 socks：SOCKS5 认证用户名（配置了才校验） |
 | `transport` | string | 可选 | 该代理单独指定 `"udp"`（client 会额外建一条 UDP 会话，见第 12 章） |
 
 ### 断线重连机制
@@ -461,7 +482,7 @@ remote_port = 63790
 
 ### 适用场景
 
-把内网 Web 服务暴露到公网，基于 **Host 头路由**。多个 HTTP 代理**共享 server 的 8080 端口**。
+把内网 Web 服务暴露到公网，基于 **明文 HTTP 的 Host 头路由**。多个 HTTP 代理**共享 server 的 ingress 端口**（默认 8080，可用 `http_ingress_port` 修改）。
 
 ### 工作原理
 
@@ -534,21 +555,22 @@ server {
 
 ### HTTPS / TLS 支持
 
-Linker 的 HTTP 代理是**纯 TCP relay + Host 路由**，它不解析 HTTP 内容、不终止 TLS。这意味着：
+Linker 的 HTTP 代理只从**明文 HTTP** 中读取 Host 头，不做 SNI 路由，也不终止或 originate TLS。因此：
 
-- **后端 HTTPS**：linkerd 透明转发，后端自己处理证书
-- **前端 HTTPS**：推荐在 server 前面加 nginx/Caddy 做 TLS 终止，再反代到 linkerd 的 8080
+- **前端 HTTPS**：在 server 前面用 nginx/Caddy 终止 TLS，再以明文 HTTP 反代到 linkerd ingress，并保留 `Host` 头
+- **后端 HTTPS**：`type = "http"` 不会把明文 HTTP 转成 HTTPS；后端只监听 HTTPS 时，应改用 `type = "tcp"` 做端到端 TCP 转发
+- **不要把浏览器直接指向 ingress 的 HTTPS 端口**：裸 TLS ClientHello 没有 HTTP Host 头，无法按 `custom_domains` 路由
 
 ```
-浏览器 ──TLS──► Caddy/nginx ──HTTP──► linkerd:8080 ──yamux──► client ──► 本地 HTTPS
+浏览器 ──TLS──► Caddy/nginx ──HTTP + Host──► linkerd:8080 ──yamux──► client ──► 本地 HTTP
 ```
 
 ### 端口冲突说明
 
-HTTP ingress 默认硬编码 **8080**（见 `linkerd-server/src/lib.rs` 里的 `DEFAULT_HTTP_INGRESS_PORT`）。如果这个端口被其他服务占用，HTTP proxy 会注册失败。
+HTTP ingress 默认监听 **8080**，可在 server 的 `[common]` 中通过 `http_ingress_port` 修改。ingress 是在首个 HTTP proxy 注册时启动的；端口被占用时会在 server 日志中报错，需要换端口后重启 client 触发重新注册。
 
 ```bash
-# 检查端口占用
+# 检查默认端口占用（改过配置就换成实际端口）
 lsof -i :8080
 ```
 
@@ -599,9 +621,10 @@ server 用 `client_addr → yamux_stream` 映射维护会话，超时自动回�
 
 ### 注意事项
 
-1. **remote_port 必填**：UDP 代理需要 server 端明确绑定端口（TCP 可以随机分配）
+1. **remote_port 可省略**：省略时 server 自动分配 UDP 端口，并从注册事件/日志中返回实际端口；需要固定入口时显式配置
 2. **NAT 设备穿透不稳定**：UDP 对 NAT 类型敏感，对称 NAT 可能丢包
-3. **流量审计**：UDP 代理不在 Dashboard 里展示每条 proxy 的 bytes 统计（全局总量有）
+3. **流量审计**：per-proxy 的 bytes 统计按 `(session, proxy)` 归属，同名 proxy 在不同会话之间互不覆盖
+4. **会话上限**：单个 UDP proxy 默认并发会话上限 `udp_session_limit = 1024`，且空闲 `udp_session_idle_secs = 60` 后回收，防伪造源地址放大
 
 ---
 
@@ -645,6 +668,7 @@ client_id = "db-server-01"    # 可选：便于区分 owner
 [[proxies]]
 name = "secret-db"
 type = "stcp"
+role = "server"               # 默认值；owner 侧 local_ip/local_port 是后端地址
 local_ip = "127.0.0.1"
 local_port = 5432
 secret_key = "abc123-xYz-secret"    # 必须和 visitor 一致
@@ -660,12 +684,15 @@ token = "my-secret-token"
 client_id = "dev-laptop"
 
 [[proxies]]
-name = "db-via-stcp"
+name = "secret-db"
 type = "stcp"
+role = "visitor"                    # 关键：本端在 local_ip:local_port 上监听
 local_ip = "127.0.0.1"
 local_port = 15432                  # 本地映射端口
 secret_key = "abc123-xYz-secret"    # 和 owner 一致
 ```
+
+> `name` 必须与 owner 一致（server 用 `name:secret_key` 匹配），`role` 决定 `local_port` 是"后端端口"还是"本地监听端口"。不写 `role` 默认 `server`，此时 visitor 不会监听，连接会失败。
 
 ### 使用
 
@@ -683,7 +710,9 @@ psql -h 127.0.0.1 -p 15432 -U root -d mydb
 
 ### 多 Owner / 多 Visitor
 
-同一个 `secret_key` 可以有多个 owner 注册（key = `name:secret_key`），最后一个注册的会覆盖。多个 visitor 可以同时用同一个 secret_key，server 会分别为每个 visitor 开独立 relay stream。
+registry key 是 `name:secret_key`：同名 + 同 secret 的 owner 重新注册会覆盖上一条（重连场景）。多个 visitor 可以同时用同一个 secret_key，server 会分别为每个 visitor 开独立 relay stream。
+
+> 安全提示：`secret_key` 就是访问凭证，泄露等于把后端开放给持有者。请用长随机串，并配合 server 的 `token`。
 
 ---
 
@@ -706,12 +735,15 @@ Owner NAT ──────────────── P2P UDP 打洞 ──
  Owner local service                                     Visitor local client
 ```
 
-### P2P 流程
+### P2P 流程（当前实现）
 
-1. Owner 端 `detect_nat_type()` — 用 STUN 探测 NAT 类型（默认用 Google STUN servers）
-2. Server 交换 Owner/Visitor 的 external_addr
-3. 两端各自绑定 UDP socket，尝试向对方 external_addr 打洞
-4. 两边都 p2p_ready → 直接 UDP 隧道；失败 → 回退 relay
+1. Visitor 本地连接到达 → 向 server 发 `XtcpBindReq`（独立数据流）
+2. Server 给 owner / visitor 各发一次 `XtcpP2pReq`（`target_addr` 为空），两端在**同一个** UDP socket 上做 STUN，回 `XtcpP2pResp`（带 external_addr）
+3. Server 交换两边的 external_addr，再发一次 `XtcpP2pReq`（带 target_addr）
+4. 两端继续在同一个 socket 上打洞；visitor 作为可靠 UDP 流的**发起方**，owner 作为**接受方**，握手成功即进入 P2P 数据面
+5. Visitor 用 `XtcpP2pResult` 回报结果：成功则 server 关闭协调流；失败才回退 STCP relay（**不会**并行双开数据面）
+
+> 关键点：STUN 与打洞必须复用同一个 socket。另开 socket 探测到的映射端口与打洞端口不同，交换出去的公网地址无效。
 
 ### NAT 类型与打洞成功率
 
@@ -723,7 +755,8 @@ Owner NAT ──────────────── P2P UDP 打洞 ──
 | **Port Restricted** | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **Symmetric** | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-> 简化版 NAT 检测：Owner 探测后会上报 NAT 类型到 Server。Symmetric + Symmetric 互相基本无法 P2P，此时直接走 relay。
+> 当前 NAT 检测是简化版，只区分 `Open` / `PortRestricted` / `Blocked`。
+> 能否打洞最终由可靠 UDP 流握手是否成功决定，失败会自动回退 relay，因此上表只是经验预期。
 
 ### 配置示例
 
@@ -739,6 +772,7 @@ client_id = "office-camera"
 [[proxies]]
 name = "camera-video"
 type = "xtcp"
+role = "server"
 local_ip = "127.0.0.1"
 local_port = 8081
 secret_key = "camera-stcp-secret"
@@ -754,10 +788,11 @@ token = "my-secret-token"
 client_id = "home-laptop"
 
 [[proxies]]
-name = "camera-client"
+name = "camera-video"            # 必须和 owner 同名
 type = "xtcp"
+role = "visitor"
 local_ip = "127.0.0.1"
-local_port = 18081
+local_port = 18081               # 本地映射端口
 secret_key = "camera-stcp-secret"
 ```
 
@@ -772,10 +807,10 @@ curl http://127.0.0.1:18081/stream
 
 Server 日志会打印：
 ```
-INFO xtcp bind accepted proxy=camera-video p2p_possible=true
-INFO XTCP P2P hole punching SUCCESS — direct UDP path
+INFO xtcp: exchanging external addresses owner_ext=... visitor_ext=...
+INFO xtcp: P2P established, dropping relay streams        # 打洞成功
 # 或者
-INFO XTCP P2P failed, falling back to relay
+INFO xtcp: P2P unavailable, falling back to relay         # 打洞失败，自动回退
 ```
 
 ### STUN Server 列表（代码内置）
@@ -843,8 +878,23 @@ name = "outbound-proxy"
 type = "socks"
 local_ip = "127.0.0.1"     # SOCKS5 listener 绑定本地回环
 local_port = 1080           # SOCKS5 标准端口
-# secret_key = "socks-pw"  # 可选：SOCKS5 用户名/密码认证（留空则 NO_AUTH）
+# username = "optional"     # 可选：配置了才校验用户名
+# secret_key = "socks-pw"   # 配了就作为密码，启用 USERNAME/PASSWORD 认证；留空则 NO_AUTH
 ```
+
+### 服务端出站策略（重要）
+
+Server 对 SOCKS 请求默认执行出站管控（`[common]`）：
+
+```toml
+# 默认拒绝 loopback / 私网 / 链路本地 / 组播 / 保留地址
+socks_deny_private = true
+# 需要访问内网目标时显式加白名单（CIDR）
+socks_allowed_cidrs = ["10.10.0.0/16", "192.168.1.10/32"]
+```
+
+此外，只有**本会话注册过 `socks` proxy** 的请求才会被执行，其它请求直接丢弃。
+被拒绝的请求会计入 `linkerd_socks_egress_denied_total`。
 
 ### 使用方法
 
@@ -894,7 +944,8 @@ export https_proxy=socks5h://127.0.0.1:1080
 ### 安全建议
 
 1. **默认绑定 127.0.0.1**：SOCKS5 listener 不对外暴露，只有本机应用能访问。如果需要局域网其他设备也能用，改 `local_ip = "0.0.0.0"` 并配 `secret_key`
-2. **开启 SOCKS5 认证**：`secret_key = "strong-password"`，防止局域网他人滥用你的代理出口
+2. **开启 SOCKS5 认证**：`secret_key = "strong-password"`（密码），可选 `username`；防止局域网他人滥用你的代理出口
+3. **别放开服务端白名单**：把 `socks_deny_private = false` 等于允许隧道内任意用户探测你服务器所在内网
 3. **配合 TLS**：`tls_enable = true` 加密 Client ↔ Server 之间的 yamux 流量，防止中间人嗅探
 4. **Server 出口 IP**：Server 就是代理出口，所有流量从 Server IP 出去。不要让 Server 兼做其他业务，避免安全风险
 
@@ -1046,7 +1097,7 @@ ca_file = "/etc/linkerd/ca.pem"    # 自签证书需要；公开证书可留空
 
 ### mTLS（双向证书）
 
-Server 配置：
+Server 配置（`mtls_enable = true` **必须**同时开 `tls_only = true` 并提供 `ca_file`，否则配置校验直接报错）：
 ```toml
 [common]
 tls_only = true
@@ -1062,8 +1113,11 @@ Client 配置：
 tls_enable = true
 ca_file   = "ca.pem"
 cert_file = "client.pem"
-key_file  = "client.key"
+key_file  = "client.key"          # cert_file/key_file 必须成对出现
 ```
+
+> 行为说明：`insecure = true` 是真正的"跳过证书校验"（使用 rustls 的 dangerous verifier），
+> 不是"空信任库"；开启后 `ca_file` 会被忽略。仅限开发调试。
 
 ### 证书文件权限
 
@@ -1144,13 +1198,14 @@ enabled = true
 4. **端口对号**：server 若写了 `bind_udp_port`（例如 7001），client 必须配 `udp_port = 7001`；
    不填 `udp_port` 时 client 默认连 `server_port`，两端不同号会一直 `udp handshake timeout`
 5. **确认生效**：`curl -s http://<server>:7003/metrics | grep transport_udp`，
-   看到 `tx_bytes_total` 持续增长即说明隧道走了 UDP
-6. **确认没回退**：`linkerd_transport_fallback_total` 应保持 0；日志里不应出现
-   `UDP handshake failed, falling back to TCP`
+   看到 `linkerd_transport_udp_sessions_total{role="server"}` 增加、收发字节持续增长即说明隧道走了 UDP
+6. **确认没回退**：client 日志应出现 `using udp transport`，且不应出现
+   `udp transport failed, falling back to tcp`
 
 > 只改一端不会生效：client 发 UDP、server 只监听 TCP 时会超时后回退，表现为"改完没变化"。
-> 排查端口是否真通，最简单的是看 client 启动日志里的 `connecting via udp peer=<ip>:<port>`，
-> 确认这个端口与服务端 `ss -ulnp | grep linkerd` 的输出一致。
+> 排查端口是否真通，最简单的是看 client 启动日志里的 `connecting via udp`，
+> 确认目标端口与服务端 `ss -ulnp | grep linkerd` 的输出一致。
+> `linkerd_transport_fallback_total` 是 client 进程内埋点；当前 client 不启动 Prometheus exporter，不能从 server 的 `:7003/metrics` 抓取。
 
 ### 字段说明（`[transport.udp]`）
 
@@ -1189,17 +1244,19 @@ transport = "udp"          # 该代理单独走 UDP 会话
 
 ### 观测指标
 
-| 指标 | 说明 |
-|---|---|
-| `linkerd_transport_udp_tx_bytes_total` / `rx_bytes_total` | UDP 隧道收发字节 |
-| `linkerd_transport_udp_retransmits_total` | 重传次数（≈ 丢包量） |
-| `linkerd_transport_udp_rtt_ms` | 平滑 RTT |
-| `linkerd_transport_udp_loss_ratio` | 估计丢包率 |
-| `linkerd_transport_udp_delivery_mbps` | 交付速率估计 |
-| `linkerd_transport_fec_recovered_total` | FEC 免重传恢复的段数 |
-| `linkerd_transport_fallback_total` | UDP 失败回退 TCP 的次数 |
-| `linkerd_transport_udp_inflight_bytes` | 在途（已发未确认）字节数，用于判断是否被窗口卡住 |
-| `linkerd_transport_udp_sessions_total` | UDP 会话建立次数（`role="client"/"server"`） |
+Server 的 `/metrics` 只包含 **server 进程**产生的指标。下表标注了来源；client-only 指标目前用于进程内统计，不能从 server 端口抓取。
+
+| 指标 | 来源 | 说明 |
+|---|---|---|
+| `linkerd_transport_udp_tx_bytes_total` / `rx_bytes_total` | server / client | UDP 隧道收发字节 |
+| `linkerd_transport_udp_retransmits_total` | server / client | 重传次数（≈ 丢包量） |
+| `linkerd_transport_udp_rtt_ms` | server / client | 平滑 RTT |
+| `linkerd_transport_udp_loss_ratio` | server / client | 估计丢包率 |
+| `linkerd_transport_udp_delivery_mbps` | server / client | 交付速率估计 |
+| `linkerd_transport_fec_recovered_total` | server / client | FEC 免重传恢复的段数 |
+| `linkerd_transport_udp_inflight_bytes` | server / client | 在途（已发未确认）字节数 |
+| `linkerd_transport_udp_sessions_total` | server / client | UDP 会话建立次数（`role="client"/"server"`） |
+| `linkerd_transport_fallback_total` | client only | UDP 失败回退 TCP 的次数；同时看 client 日志 |
 
 ### 本地实测（loopback + 丢包模拟器，release 构建）
 
@@ -1225,12 +1282,12 @@ cargo test -p linkerd-transport-udp --release --test transport -- --nocapture --
 iperf3 -c <server-ip> -u -b 20M -R -t 30
 #   Lost/Total Datagrams 就是端到端真实丢包率，与 MTR 中间跳的百分比无关
 
-# 2) 切换 transport 后看隧道自身的统计
-curl -s http://<server-ip>:7003/metrics | grep -E "transport_udp|fec|fallback"
+# 2) 切换 transport 后看 server 侧隧道统计
+curl -s http://<server-ip>:7003/metrics | grep -E "transport_udp|fec"
 #   loss_ratio     ≈ 链路真实丢包（应接近 iperf3 的结果）
 #   delivery_mbps  = 当前实际吞吐
 #   retransmits    = 重传量，FEC 生效后应明显下降
-#   fallback_total = 0 才说明真的在跑 UDP
+# 另看 client 日志：出现 "using udp transport" 才未回退 TCP
 
 # 3) 端到端业务验证（通过任意一个代理下载大文件）
 curl -o /dev/null http://<server-ip>:8080/64mb.bin -H "Host: your.domain"
@@ -1242,7 +1299,7 @@ curl -o /dev/null http://<server-ip>:8080/64mb.bin -H "Host: your.domain"
 |---|---|
 | `delivery_mbps` 稳定在 2~10 | 正常，相对 TCP 的 0.5 Mbps 已是数倍提升 |
 | `delivery_mbps` 长期 < 1 | 检查 FEC 是否开启、`mtu` 是否过大、是否被丢到拥塞队列 |
-| `fallback_total` 持续增长 | UDP 被阻断/限速，退回 `tcp` 或换线路 |
+| client 日志反复出现 `falling back to tcp` | UDP 被阻断/限速，退回 `tcp` 或换线路 |
 | `loss_ratio` 远高于 `iperf3` 结果 | 本机或中间设备有 UDP 限速，考虑 `pacing.max_rate_mbps` 降速 |
 
 > **别用 MTR 的中间跳丢包率判断链路质量**。骨干路由器对 ICMP TTL-expired 有速率限制，
@@ -1328,13 +1385,15 @@ curl -u admin:admin123 http://127.0.0.1:7002/api/status
 
 | 指标名 | 类型 | 说明 |
 |---|---|---|
-| `linkerd_proxy_bytes_total` | Counter | 代理累计流量（按 proxy 名称分） |
-| `linkerd_proxy_connections_active` | Gauge | 活跃代理连接数 |
-| `linkerd_server_clients_connected` | Gauge | 在线 client 数 |
+| `linkerd_server_clients_connected` | Gauge | 活动会话数；同一 client 的 TCP/UDP 双 transport 会话会分别计数 |
 | `linkerd_handshake_errors_total` | Counter | Token 不匹配等握手错误 |
-| `linkerd_reconnect_attempts_total` | Counter | client 重连次数 |
-| `linkerd_reconnect_success_total` | Counter | client 重连成功次数 |
-| `linkerd_relay_bytes_total` | Counter | 中继数据量 |
+| `linkerd_relay_bytes_total` | Counter | TCP/HTTP/STCP/XTCP relay 与 SOCKS 转发的累计字节数 |
+| `linkerd_xtcp_p2p_success_total` / `linkerd_xtcp_p2p_failure_total` | Counter | XTCP 打洞成功 / 失败并回退的次数 |
+| `linkerd_socks_egress_denied_total` | Counter | SOCKS 出站被策略拒绝的次数 |
+| `linkerd_session_idle_timeout_total` | Counter | 控制流空闲超时回收的会话数 |
+
+> 每个 proxy 的独立流量与活跃状态请看 Dashboard `/api/proxies`；当前没有 `linkerd_proxy_bytes_total` 或 `linkerd_proxy_connections_active` 这两个 Prometheus 指标。
+> `linkerd_reconnect_attempts_total`、`linkerd_reconnect_success_total` 和 `linkerd_transport_fallback_total` 是 client 进程内埋点，不会出现在 server 的 `/metrics` 中。
 
 ### Prometheus scrape 配置
 
@@ -1439,19 +1498,19 @@ OPTIONS:
 | server 日志 `Address already in use` | 端口被占 | `lsof -i :7000` |
 | client 不断重连 | server 主端口不通 | `telnet server 7000` |
 | HTTP 代理 404 | Host 头没匹配到 DNS | `dig api.yourdomain.com` |
-| HTTP ingress 启动失败 | 8080 被占 | `lsof -i :8080` |
-| STCP 连不上 | secret_key 不匹配 / owner 没注册 | Dashboard 看 clients/proxies |
-| XTCP 一直 relay | 两端 NAT 类型不支持 P2P | 日志搜 `p2p_possible` |
+| HTTP ingress 启动失败 | ingress 端口被占（默认 8080） | `lsof -i :8080`，或修改 `http_ingress_port` |
+| STCP 连不上 | secret_key/name 不匹配、owner 没注册或 visitor 未设 `role = "visitor"` | Dashboard 看 clients/proxies，核对两端配置 |
+| XTCP 一直 relay | NAT/防火墙导致打洞失败，或 STUN 不可达 | 日志搜 `P2P established` / `falling back to relay` |
 | Dashboard 访问不了 | 绑定了 127.0.0.1 | 改 server.toml `addr = "0.0.0.0"` |
 | TLS 握手失败 | 证书过期 / CN 不匹配 | `openssl x509 -in server.pem -text` |
 | mTLS 握手失败 | client 证书不被 CA 签发 | 检查 ca_file |
 | UDP 代理丢包严重 | NAT 类型或防火墙 | 换 TCP / 用 STCP relay |
-| `transport = "udp"` 不生效 | 只改了一端 / 未放行 UDP | `curl :7003/metrics \| grep transport_udp`，看 `fallback_total` |
+| `transport = "udp"` 不生效 | 只改了一端 / 未放行 UDP | 看 client 是否有 `using udp transport`，并检查 server 的 `transport_udp` 指标 |
 | UDP 隧道频繁回退 TCP | UDP 被阻断或限速 | 放行 `7000/udp`；日志搜 `falling back to TCP` |
 | UDP 模式下吞吐低于 TCP | 丢包过高 / MTU 过大 | 开 `fec.enabled`、`mtu = 1000`，见第 12 章 |
 | SOCKS5 端口连接不上 | Client 未启动 / 1080 被占 | `lsof -i :1080` |
 | SOCKS5 curl 超时 | Server connect 目标超时（10s） | Server 日志搜 `SOCKS request` |
-| SOCKS5 curl 立即被拒 | secret_key 不匹配（开了 auth 但没传） | 检查 SOCKS5 客户端是否带认证 |
+| SOCKS5 curl 立即被拒 | 认证失败，或目标被 server 出站策略拒绝 | 检查用户名/密码；私网目标需配置 `socks_allowed_cidrs` |
 
 ### 日志等级
 
@@ -1493,15 +1552,15 @@ cargo build --release --bin linkerd-server && \
 | 维度 | TCP | UDP | HTTP | STCP | XTCP | **SOCKS5** |
 |---|---|---|---|---|---|---|
 | **方向** | 内网穿透 | 内网穿透 | 内网穿透 | 内网穿透 | 内网穿透 | **出站代理** |
-| **Server 端口暴露** | 独立端口 | 独立端口 | 共享 8080 | 不暴露 | 不暴露 | **不暴露** |
-| **Client 端口监听** | 无 | 无 | 无 | 无 | 无 | **SOCKS5 listener** |
-| **访问控制** | 无 | 无 | DNS + Host | secret_key | secret_key | NO_AUTH / 用户密码 |
+| **Server 端口暴露** | 独立端口 | 独立端口 | 共享 ingress（默认 8080） | 不暴露 | 不暴露 | **不暴露** |
+| **Client 端口监听** | 无 | 无 | 无 | visitor 监听 | visitor 监听 | **SOCKS5 listener** |
+| **访问控制** | 无 | 无 | DNS + Host | secret_key | secret_key | NO_AUTH / 用户密码 + server 出站策略 |
 | **NAT 穿透** | 依赖 server relay | 依赖 server relay | 依赖 server relay | relay 模式 | P2P 优先+relay | **Server 直接出公网** |
-| **加密层** | 明/TLS | 明/TLS | 明/TLS/HTTPS | 明/TLS | 明/TLS + P2P UDP | **明/TLS（建议 TLS）** |
+| **加密层** | 明/TLS | 明/TLS | 明/TLS（HTTPS 需前置终止或改用 TCP） | 明/TLS | 明/TLS + P2P UDP | **明/TLS（建议 TLS）** |
 | **适用场景** | SSH/DB/通用 | DNS/游戏/SNMP | Web 应用 vhost | 私密内部服务 | 两端都在 NAT 后 | **出口代理/GEO 绕过** |
 | **性能** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | P2P:⭐⭐⭐⭐⭐ Relay:⭐⭐⭐ | ⭐⭐⭐⭐ |
 | **配置复杂度** | 低 | 中 | 中 | 中 | 高 | **低** |
-| **默认端口分配** | 可自动 | 必填 | 固定 8080 | N/A | N/A | **固定 1080** |
+| **默认端口分配** | 可自动 | 可自动 | ingress 默认 8080，可配置 | N/A | N/A | **本地监听端口可配置（示例 1080）** |
 
 ### 选型建议
 
@@ -1548,7 +1607,7 @@ cargo build --release --bin linkerd-server && \
 
 1. **服务器与认证**：`server_addr` / `server_port` / `token`，以及是否启用 TLS / mTLS
 2. **代理**：逐个添加代理（类型、名称、本地地址、远端端口等）。选 `http` 时会多出自定义域名列表；
-   `stcp` / `xtcp` / `socks` 需要 `secret_key` 或认证密码；`socks` 的目标端由 Server 直接出公网
+   `stcp` / `xtcp` 必须填 `secret_key`，并选择 owner / visitor 角色；`socks` 的认证密码可选，目标端由 Server 按出站策略访问
 3. **校验与保存**：点「校验」检查必填项与本地端口占用，点「测试连接」会真实建链、握手、注册后立即断开，
    返回每个代理拿到的远端端口
 

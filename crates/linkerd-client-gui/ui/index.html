@@ -9,14 +9,50 @@
 <body>
   <div class="app">
     <aside class="sidebar">
-      <div class="brand">Linker</div>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11.4 4.53" />
+            <path d="M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07l1.42-1.42" />
+          </svg>
+        </span>
+        <span class="brand-name">Linker</span>
+      </div>
       <nav>
-        <button class="nav-item active" type="button" data-page="overview">概览</button>
-        <button class="nav-item" type="button" data-page="proxies">代理</button>
-        <button class="nav-item" type="button" data-page="logs">日志</button>
-        <button class="nav-item" type="button" data-page="settings">设置</button>
+        <button class="nav-item active" type="button" data-page="overview">
+          <svg class="nav-icon" viewBox="0 0 24 24">
+            <rect x="3.5" y="3.5" width="7" height="7" rx="1.6" />
+            <rect x="13.5" y="3.5" width="7" height="7" rx="1.6" />
+            <rect x="3.5" y="13.5" width="7" height="7" rx="1.6" />
+            <rect x="13.5" y="13.5" width="7" height="7" rx="1.6" />
+          </svg>
+          <span>概览</span>
+        </button>
+        <button class="nav-item" type="button" data-page="proxies">
+          <svg class="nav-icon" viewBox="0 0 24 24">
+            <rect x="3.5" y="4" width="17" height="6.5" rx="2" />
+            <rect x="3.5" y="13.5" width="17" height="6.5" rx="2" />
+            <path d="M7 7.25h.01M7 16.75h.01" />
+          </svg>
+          <span>代理</span>
+        </button>
+        <button class="nav-item" type="button" data-page="logs">
+          <svg class="nav-icon" viewBox="0 0 24 24">
+            <path d="M4 6h16M4 12h16M4 18h10" />
+          </svg>
+          <span>日志</span>
+        </button>
+        <button class="nav-item" type="button" data-page="settings">
+          <svg class="nav-icon" viewBox="0 0 24 24">
+            <path d="M4 7h8M17 7h3M4 17h3M12 17h8" />
+            <circle cx="14.5" cy="7" r="2.2" />
+            <circle cx="9.5" cy="17" r="2.2" />
+          </svg>
+          <span>设置</span>
+        </button>
       </nav>
-      <button class="nav-item add-profile" id="new-profile" type="button">+ 新建配置</button>
+      <button class="nav-item add-profile" id="new-profile" type="button">＋ 新建配置</button>
       <div class="sidebar-foot">
         <span class="muted tiny" id="version-label">v—</span>
       </div>
@@ -157,9 +193,10 @@
               </tbody>
             </table>
             <div class="row">
+              <button class="secondary" id="btn-import-pick" type="button">导入配置文件…</button>
               <input id="io-path" type="text" spellcheck="false"
-                     placeholder="导入 / 导出的绝对路径，例如 /Users/me/client.toml" />
-              <button class="secondary" id="btn-import" type="button">导入此文件</button>
+                     placeholder="或直接填绝对路径，例如 /Users/me/client.toml" />
+              <button class="secondary" id="btn-import" type="button">导入此路径</button>
               <button class="secondary" id="btn-export" type="button">导出当前配置</button>
             </div>
             <div class="banner" id="io-error" hidden></div>

@@ -174,6 +174,16 @@ impl From<&linkerd_config::UdpOptions> for UdpTransportConfig {
 pub async fn connect(peer: SocketAddr, cfg: UdpTransportConfig) -> LinkerResult<UdpStream> {
     cfg.validate()?;
     let socket = Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?);
+    connect_on(socket, peer, cfg).await
+}
+
+/// 在**已有 socket** 上建立可靠流（XTCP 打洞后的 UDP socket 直接复用）
+pub async fn connect_on(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    cfg: UdpTransportConfig,
+) -> LinkerResult<UdpStream> {
+    cfg.validate()?;
     let conn_id = next_conn_id();
 
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(INBOUND_QUEUE);
@@ -205,6 +215,7 @@ pub async fn connect(peer: SocketAddr, cfg: UdpTransportConfig) -> LinkerResult<
         is_server: false,
         inbound: in_rx,
         established_tx: Some(established_tx),
+        reader_task: Some(reader),
     });
 
     let timeout = Duration::from_millis(cfg.handshake_timeout_ms);
@@ -212,26 +223,89 @@ pub async fn connect(peer: SocketAddr, cfg: UdpTransportConfig) -> LinkerResult<
         Ok(Ok(Ok(()))) => {
             metrics::counter!("linkerd_transport_udp_sessions_total", "role" => "client")
                 .increment(1);
-            info!(peer = %peer, conn_id, "udp session established");
-            // driver 由 stream 的通道生命周期驱动，这里 detach 掉句柄即可
+            info!(peer = %peer, conn_id, "udp session established (injected socket)");
             drop(driver);
             Ok(stream)
         }
-        Ok(Ok(Err(e))) => {
-            reader.abort();
-            Err(e)
+        Ok(Ok(Err(e))) => Err(e),
+        Ok(Err(_)) => Err(LinkerError::Connection("udp session closed during handshake".into())),
+        Err(_) => Err(LinkerError::Connection(format!(
+            "udp handshake timeout after {}ms",
+            cfg.handshake_timeout_ms
+        ))),
+    }
+}
+
+/// 在**已有 socket** 上接受来自 `peer` 的可靠流（XTCP owner 侧）
+///
+/// 会先等到对端的 SYN 包确定 conn_id，再把该包交给会话状态机。
+pub async fn accept_from(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    cfg: UdpTransportConfig,
+) -> LinkerResult<UdpStream> {
+    cfg.validate()?;
+    let mut buf = vec![0u8; 2048];
+    let wait = Duration::from_millis(cfg.handshake_timeout_ms);
+
+    let (conn_id, first) = tokio::time::timeout(wait, async {
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await?;
+            if from != peer || n < HEADER_LEN {
+                continue;
+            }
+            let Ok((hdr, _)) = Header::decode(&buf[..n]) else { continue };
+            if hdr.packet_type != PacketType::Syn || hdr.conn_id == 0 {
+                continue;
+            }
+            return Ok::<_, std::io::Error>((hdr.conn_id, Bytes::copy_from_slice(&buf[..n])));
         }
-        Ok(Err(_)) => {
-            reader.abort();
-            Err(LinkerError::Connection("udp session closed during handshake".into()))
+    })
+    .await
+    .map_err(|_| LinkerError::Connection("udp accept: SYN timeout".into()))??;
+
+    let (in_tx, in_rx) = mpsc::channel::<Bytes>(SESSION_QUEUE);
+    let reader_socket = socket.clone();
+    let reader_tx = in_tx.clone();
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            match reader_socket.recv_from(&mut buf).await {
+                Ok((n, from)) if from == peer => {
+                    if reader_tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
-        Err(_) => {
-            reader.abort();
-            Err(LinkerError::Connection(format!(
-                "udp handshake timeout after {}ms",
-                cfg.handshake_timeout_ms
-            )))
+    });
+    let _ = in_tx.try_send(first);
+
+    let (established_tx, established_rx) = oneshot::channel();
+    let (stream, driver) = stream::spawn_session(stream::SessionArgs {
+        socket,
+        peer,
+        conn_id,
+        cfg: cfg.clone(),
+        is_server: true,
+        inbound: in_rx,
+        established_tx: Some(established_tx),
+        reader_task: Some(reader),
+    });
+
+    match tokio::time::timeout(wait, established_rx).await {
+        Ok(Ok(Ok(()))) => {
+            metrics::counter!("linkerd_transport_udp_sessions_total", "role" => "server")
+                .increment(1);
+            info!(peer = %peer, conn_id, "udp session accepted (injected socket)");
+            drop(driver);
+            Ok(stream)
         }
+        Ok(Ok(Err(e))) => Err(e),
+        Ok(Err(_)) => Err(LinkerError::Connection("udp session closed during handshake".into())),
+        Err(_) => Err(LinkerError::Connection("udp accept handshake timeout".into())),
     }
 }
 
@@ -261,6 +335,19 @@ impl UdpListener {
             tokio::spawn(dispatch_loop(socket, local, cfg.clone(), sessions.clone(), accept_tx));
 
         info!(bind = %local, "udp listener started");
+        Ok(UdpListener { local, cfg, sessions, accept_rx, task })
+    }
+
+    /// 用外部已有的 socket 起 listener（例如打洞后的 socket）
+    pub fn with_socket(socket: Arc<UdpSocket>, cfg: UdpTransportConfig) -> LinkerResult<Self> {
+        cfg.validate()?;
+        let local = socket.local_addr()?;
+        let sessions: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (accept_tx, accept_rx) = mpsc::channel(64);
+        let task =
+            tokio::spawn(dispatch_loop(socket, local, cfg.clone(), sessions.clone(), accept_tx));
+        info!(bind = %local, "udp listener started (injected socket)");
         Ok(UdpListener { local, cfg, sessions, accept_rx, task })
     }
 
@@ -342,6 +429,7 @@ async fn dispatch_loop(
             is_server: true,
             inbound: in_rx,
             established_tx: Some(established_tx),
+            reader_task: None,
         });
         sessions.lock().await.insert(hdr.conn_id, in_tx.clone());
         if in_tx.try_send(pkt).is_err() {
@@ -389,6 +477,35 @@ pub(crate) fn elapsed_ms(start: Instant, now: Instant) -> u32 {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn test_stream_drop_cleans_up_client_reader() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = socket.local_addr().unwrap();
+        let (_in_tx, in_rx) = mpsc::channel(1);
+        let reader = tokio::spawn(std::future::pending::<()>());
+        let reader_handle = reader.abort_handle();
+        let (stream, driver) = stream::spawn_session(stream::SessionArgs {
+            socket,
+            peer,
+            conn_id: 1,
+            cfg: UdpTransportConfig { handshake_timeout_ms: 500, ..UdpTransportConfig::default() },
+            is_server: false,
+            inbound: in_rx,
+            established_tx: None,
+            reader_task: Some(reader),
+        });
+
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !reader_handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader task should be cleaned up when its session ends");
+        let _ = driver.await;
+    }
+
     #[test]
     fn test_default_config_valid() {
         UdpTransportConfig::default().validate().expect("default config should be valid");
@@ -417,5 +534,54 @@ mod tests {
     fn test_invalid_window() {
         let cfg = UdpTransportConfig { window: 1024, ..Default::default() };
         assert!(cfg.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod injected_socket_tests {
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
+
+    use super::*;
+
+    /// XTCP 的核心假设：同一个 UDP socket 既能打洞又能承载可靠流。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_on_and_accept_from_share_socket() {
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = a.local_addr().unwrap();
+        let addr_b = b.local_addr().unwrap();
+
+        let cfg = UdpTransportConfig::default();
+        let accept = tokio::spawn({
+            let cfg = cfg.clone();
+            async move { accept_from(b, addr_a, cfg).await }
+        });
+
+        // 模拟打洞包（会被 accept_from 忽略，只有 SYN 才建流）
+        let _ = a.send_to(b"LNKPtoken", addr_b).await;
+
+        let mut client = connect_on(a, addr_b, cfg).await.expect("connect_on failed");
+        let mut server = accept.await.unwrap().expect("accept_from failed");
+
+        client.write_all(b"HELLO").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"HELLO");
+
+        server.write_all(b"WORLD").await.unwrap();
+        server.flush().await.unwrap();
+        let mut buf2 = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf2, b"WORLD");
     }
 }

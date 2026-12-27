@@ -39,19 +39,38 @@ fn example_config() -> &'static str {
 bind_addr = "0.0.0.0"
 # 控制端口 (client 连这个)
 bind_port = 7000
+# UDP 隧道入口：仅 transport = "udp" 且需要与 bind_port 不同号时配置
+# XTCP 打洞不使用 server 的固定 UDP 端口
+# bind_udp_port = 7001
+# 隧道传输方式：tcp（默认）/ udp；udp 模式下仍保留 TCP 监听用于回退
+# transport = "udp"
 # 鉴权 token，client 必须提供相同 token 才能握手
+# 不配 token = 任何客户端都能接入，仅限可信网络
 token = "your-secret-token-here"
 # 开启 TLS 则强制 client 用 TLS 连接
 # tls_only = false
 # cert_file = "cert.pem"
 # key_file = "key.pem"
+# mTLS：必须同时开 tls_only 并提供 ca_file
+# mtls_enable = false
+# ca_file = "ca.pem"
+# HTTP 代理共享的 ingress 端口
+# http_ingress_port = 8080
+# 会话空闲超时（秒）
+# session_idle_timeout_secs = 90
+# SOCKS 出站默认拒绝回环/私网；需要放行时用白名单
+# socks_deny_private = true
+# socks_allowed_cidrs = []
+# 单个 UDP proxy 的并发会话上限与空闲回收时间
+# udp_session_limit = 1024
+# udp_session_idle_secs = 60
 
 [dashboard]
 # Web Dashboard (默认开启，enabled = false 可关闭)
 enabled = true
 addr = "0.0.0.0"
 port = 7002
-# user/password 可选 Basic Auth
+# user/password 可选 Basic Auth（绑定 0.0.0.0 且不配置会打印安全告警）
 # user = "admin"
 # password = "admin123"
 
@@ -60,6 +79,24 @@ port = 7002
 enabled = true
 addr = "0.0.0.0"
 port = 7003
+
+# ---- UDP 隧道参数（仅 transport = "udp" 时生效）----
+# [transport.udp]
+# mtu = 1200
+# window = 4194304
+# keepalive_ms = 15000
+# handshake_timeout_ms = 5000
+#
+# [transport.udp.fec]
+# enabled = false
+# data_shards = 8
+# parity_shards = 2
+# adaptive = true
+#
+# [transport.udp.pacing]
+# enabled = false
+# max_rate_mbps = 100
+# gain = 1.25
 "#
 }
 
@@ -86,6 +123,19 @@ async fn main() -> anyhow::Result<()> {
     if cli.dry_run {
         info!("✅ config validated successfully (dry-run mode)");
         return Ok(());
+    }
+
+    // ---- 安全相关启动告警 ----
+    if cfg.common.token.is_none() {
+        tracing::warn!(
+            "common.token 未配置：任何能连上端口的客户端都会被接受，请仅在可信网络中使用"
+        );
+    }
+    if cfg.dashboard.enabled && cfg.dashboard.user.is_none() && cfg.dashboard.addr == "0.0.0.0" {
+        tracing::warn!(
+            dashboard = %format!("{}:{}", cfg.dashboard.addr, cfg.dashboard.port),
+            "Dashboard 监听在 0.0.0.0 且未配置 user/password，任何可达用户都能读取代理状态"
+        );
     }
 
     // ---- Metrics ----

@@ -65,7 +65,34 @@ async fn auth_middleware(
     let u = parts.next().unwrap_or("");
     let p = parts.next().unwrap_or("");
 
-    if u == expected_user && p == expected_pass { next.run(req).await } else { unauthorized() }
+    // 常量时间比较，避免用响应时间侧信道猜凭证
+    if ct_eq(u, expected_user) & ct_eq(p, expected_pass) {
+        next.run(req).await
+    } else {
+        unauthorized()
+    }
+}
+
+/// 常量时间字符串比较（长度不同直接返回 false，长度本身不是秘密）
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// 所有响应都禁止缓存：Dashboard 数据实时变化，且含凭证保护的运维信息
+async fn no_store_middleware(req: Request<axum::body::Body>, next: middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    response
 }
 
 fn unauthorized() -> Response {
@@ -140,7 +167,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/status", get(status))
         .route("/api/clients", get(clients))
         .route("/api/proxies", get(proxies))
+        // /api/health 也需要鉴权：它作为 Dashboard 的一部分暴露服务存在性，
+        // 需要免鉴权探活时请改用配置了认证的外部探测端点。
         .route("/api/health", get(health))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn(no_store_middleware))
         .with_state(state)
 }

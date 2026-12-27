@@ -12,3 +12,4 @@
 .superpowers/
 # Tauri build 生成物（capabilities schema 每次构建重新生成）
 /crates/linkerd-client-gui/gen/
+.trae*

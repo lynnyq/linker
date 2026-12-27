@@ -3,6 +3,7 @@
 //! 装配顺序：单实例/自启/通知插件 → 共享状态 → 日志订阅者 → 托盘 → 事件桥
 //! → 流量采样 → 窗口显示策略。窗口以 `visible: false` 创建，前端首帧就绪后再显示。
 
+mod certs;
 mod commands;
 mod events;
 mod logging;
@@ -30,6 +31,7 @@ fn main() {
             None,
         ))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
@@ -51,6 +53,7 @@ fn main() {
             commands::clear_logs,
             commands::update_settings,
             commands::reveal_config_dir,
+            commands::import_cert_file,
             commands::check_update,
             commands::install_update,
         ])

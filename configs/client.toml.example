@@ -6,6 +6,10 @@ server_addr = "linker.example.com"
 server_port = 7000
 # token = "${LINKER_TOKEN}"
 # tls_enable = true
+# ca_file = "/etc/linkerd/ca.pem"       # 自签 CA / mTLS 时配置
+# insecure = false                      # 仅开发：true 会跳过所有证书校验并忽略 ca_file
+# cert_file = "/etc/linkerd/client.pem" # mTLS 客户端证书，需与 key_file 成对
+# key_file = "/etc/linkerd/client.key"
 # client_id = "my-machine-01"
 
 # 隧道传输方式（默认 tcp；必须与 server 一致才能走 UDP）
@@ -31,28 +35,51 @@ local_port = 8080
 custom_domains = ["www.example.com"]
 
 # STCP 代理 - 秘密 TCP，只有知道 secret_key 才能访问
+# owner 侧（持有后端服务）
 [[proxies]]
 name = "secret-db"
 type = "stcp"
+role = "server"               # 默认值；owner 侧 local_port 是后端端口
 local_ip = "127.0.0.1"
 local_port = 5432
 secret_key = "${STCP_KEY}"
 
-# XTCP 代理 - P2P 点对点穿透
+# visitor 侧（另一台机器）：在本地 15432 监听，流量穿透到 owner 的 5432
+# [[proxies]]
+# name = "secret-db"
+# type = "stcp"
+# role = "visitor"
+# local_ip = "127.0.0.1"
+# local_port = 15432
+# secret_key = "${STCP_KEY}"
+
+# XTCP 代理 - 先尝试 UDP 打洞（P2P），失败自动回退 STCP relay
 [[proxies]]
 name = "p2p-transfer"
 type = "xtcp"
+role = "server"
 local_ip = "127.0.0.1"
 local_port = 8888
 secret_key = "${XTCP_KEY}"
 
+# XTCP visitor 侧（另一台机器）：本地 18888 监听；name/secret_key 与 owner 一致
+# [[proxies]]
+# name = "p2p-transfer"
+# type = "xtcp"
+# role = "visitor"
+# local_ip = "127.0.0.1"
+# local_port = 18888
+# secret_key = "${XTCP_KEY}"
+
 # SOCKS5 出站代理 - 本地应用通过远程 Server 访问公网
+# 注意：server 默认拒绝回环/私网/链路本地目标（socks_deny_private = true）
 [[proxies]]
 name = "outbound"
 type = "socks"
 local_ip = "127.0.0.1"       # SOCKS5 listener bind（建议只绑本机）
 local_port = 1080             # SOCKS5 标准端口
-# secret_key = "${SOCKS_PW}"  # 可选：SOCKS5 用户名/密码认证
+# username = "optional-user"  # 可选；不填则任意用户名
+# secret_key = "${SOCKS_PW}"  # 配了就作为密码，启用用户名/密码认证
 # 留空则 NO_AUTH；如果想局域网其他设备也能连 + 加认证：
 # local_ip = "0.0.0.0"
 # secret_key = "your-socks-password"

@@ -66,5 +66,4 @@ pub enum AnyMessage {
     Heartbeat(Heartbeat),
     HeartbeatAck(HeartbeatAck),
     TcpProxyRequest(TcpProxyRequest),
-    TcpProxyResponse(TcpProxyResponse),
 }

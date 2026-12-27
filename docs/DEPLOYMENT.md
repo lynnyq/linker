@@ -303,7 +303,7 @@ certbot renew --dry-run   # 测试续期
 systemctl list-timers | grep certbot    # 确认定时器在跑
 ```
 
-续期后需要重载 linkerd-server（可选，TLS 证书在新连接时重新读取）：
+续期后需要重启 linkerd-server。当前 TLS acceptor 在启动时构建，不会自动热加载磁盘上的新证书：
 
 ```bash
 # certbot renew 成功后自动 reload
@@ -320,8 +320,8 @@ openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
   -subj "/CN=linker.local" \
   -addext "subjectAltName=DNS:linker.local,IP:192.168.1.100"
 
-# client 端需要把 server.crt 放到受信任 CA 列表
-# 或用 tls_enable = true + insecure 模式（如果 client 支持）
+# client 端把 server.crt（或签发它的 CA）配置为 ca_file
+# 仅限开发测试也可设置 tls_enable = true + insecure = true；这会跳过全部证书校验，生产禁用
 ```
 
 ### 4.3 方案 C：mTLS 双向认证
@@ -358,9 +358,9 @@ mtls_enable = true
 
 ```toml
 tls_enable = true
-ca_file         = "/etc/linkerd/certs/ca.crt"
-client_cert_file = "/etc/linkerd/certs/client.crt"
-client_key_file  = "/etc/linkerd/certs/client.key"
+ca_file   = "/etc/linkerd/certs/ca.crt"
+cert_file = "/etc/linkerd/certs/client.crt"
+key_file  = "/etc/linkerd/certs/client.key"
 ```
 
 ### 4.4 证书权限
@@ -380,9 +380,9 @@ chmod 644 /etc/linkerd/certs/*.crt
 | 端口 | 协议 | 说明 | 是否必须 |
 |---|---|---|---|
 | 7000 | TCP | 控制端口（client 连入） | ✅ 必须 |
-| 7001 | UDP | XTCP 需要（可选） | 可选 |
-| 6000-6100 | TCP | TCP/UDP 代理端口范围（按需开放） | 按需 |
-| 8080 | TCP | HTTP ingress（如用 HTTP 代理） | 按需 |
+| 7000（或 `bind_udp_port`） | UDP | 仅 `transport = "udp"` 的隧道入口；XTCP 打洞不使用 server 固定端口 | 按需 |
+| 6000-6100 | TCP/UDP | 代理暴露端口范围（按实际协议开放） | 按需 |
+| 8080（可配置） | TCP | HTTP ingress（如用 HTTP 代理） | 按需 |
 | 7002 | TCP | Dashboard（建议只绑 127.0.0.1 + SSH tunnel） | 不建议直接公网 |
 | 7003 | TCP | Metrics（只绑 127.0.0.1 让本机 Prometheus 拉） | 不建议公网 |
 
@@ -401,8 +401,12 @@ ufw allow 7000/tcp
 
 # TCP 代理端口范围（按需）
 ufw allow 6000:6100/tcp
+# UDP 代理使用相同范围时另行放行（按需）
+# ufw allow 6000:6100/udp
+# UDP 隧道传输（仅 transport = "udp"）
+# ufw allow 7000/udp
 
-# HTTP ingress
+# HTTP ingress（默认 8080；修改 http_ingress_port 后需同步调整）
 ufw allow 8080/tcp
 
 # 启用
@@ -520,7 +524,14 @@ journald 自动轮转，不用额外配置。如果把日志写到文件，用 l
 
 ### 7.1 Prometheus 抓取配置
 
-linkerd-server 已内置 `metrics-exporter-prometheus`，默认在 `127.0.0.1:7003` 提供 `/metrics`：
+linkerd-server 已内置 `metrics-exporter-prometheus`，默认监听 `0.0.0.0:7003`。生产环境建议只对可信监控网开放；以下本机抓取示例先将接口绑定到回环地址：
+
+```toml
+[metrics]
+enabled = true
+addr = "127.0.0.1"
+port = 7003
+```
 
 ```yaml
 # prometheus.yml
@@ -531,7 +542,7 @@ scrape_configs:
     scrape_interval: 15s
 ```
 
-如果 Prometheus 在另一台机器，Dashboard 端口就**不能绑 127.0.0.1**：
+如果 Prometheus 在另一台机器，Metrics 端口就**不能绑 127.0.0.1**：
 
 ```toml
 [metrics]
@@ -544,10 +555,14 @@ port = 7003
 
 | 指标 | 类型 | 含义 |
 |---|---|---|
-| `linkerd_server_clients_connected` | Gauge | 当前已连接 client 数 |
+| `linkerd_server_clients_connected` | Gauge | 当前活动会话数（同一 client 的双 transport 会话分别计数） |
 | `linkerd_handshake_errors_total` | Counter | 握手失败次数（认证失败） |
-| `linkerd_proxy_connections_active` | Gauge | 当前活跃转发连接数 |
-| `linkerd_proxy_bytes_total` | Counter | 累计转发字节数（分 in/out） |
+| `linkerd_relay_bytes_total` | Counter | TCP/HTTP/STCP/XTCP relay 与 SOCKS 的累计转发字节数 |
+| `linkerd_session_idle_timeout_total` | Counter | 因控制流空闲超时回收的会话数 |
+| `linkerd_xtcp_p2p_success_total` / `linkerd_xtcp_p2p_failure_total` | Counter | XTCP 打洞成功 / 失败回退次数 |
+| `linkerd_socks_egress_denied_total` | Counter | SOCKS 出站被策略拒绝的次数 |
+
+每个 proxy 的独立流量请看 Dashboard `/api/proxies`。`linkerd_reconnect_*` 与 `linkerd_transport_fallback_total` 是 client 进程内指标，不在 server 的 `/metrics` 中。
 
 ### 7.3 Grafana Dashboard
 
@@ -557,24 +572,24 @@ port = 7003
 {
   "panels": [
     {
-      "title": "Active Clients",
+      "title": "Active Sessions",
       "type": "stat",
       "targets": [
         {"expr": "linkerd_server_clients_connected"}
       ]
     },
     {
-      "title": "Proxy Connections",
+      "title": "XTCP P2P Failures (5m rate)",
       "type": "timeseries",
       "targets": [
-        {"expr": "linkerd_proxy_connections_active"}
+        {"expr": "rate(linkerd_xtcp_p2p_failure_total[5m])"}
       ]
     },
     {
       "title": "Bytes Transferred (5m rate)",
       "type": "timeseries",
       "targets": [
-        {"expr": "rate(linkerd_proxy_bytes_total[5m])"}
+        {"expr": "rate(linkerd_relay_bytes_total[5m])"}
       ]
     },
     {

@@ -26,6 +26,9 @@ pub struct ProxyInfo {
 }
 
 /// 全局 Dashboard State — server/dashboard 共享
+///
+/// `proxies` 的 key 是 `"{session_id}:{proxy_name}"`：不同会话可以注册同名 proxy，
+/// 统计不会互相覆盖/串流量。
 #[derive(Clone, Default)]
 pub struct DashboardState {
     pub clients: Arc<RwLock<HashMap<u32, ClientInfo>>>,
@@ -39,6 +42,11 @@ pub struct DashboardState {
 impl DashboardState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 代理统计键：会话内唯一
+    pub fn proxy_key(session_id: u32, proxy_name: &str) -> String {
+        format!("{session_id}:{proxy_name}")
     }
 
     pub async fn register_client(&self, session_id: u32, client_id: &str) {
@@ -55,12 +63,23 @@ impl DashboardState {
     }
 
     pub async fn unregister_client(&self, session_id: u32) {
-        self.clients.write().await.remove(&session_id);
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        // 只有确实移除过才递减，避免重复注销把 gauge 减成天文数字
+        let removed = self.clients.write().await.remove(&session_id).is_some();
+        if removed {
+            self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        }
         self.proxies.write().await.retain(|_, p| p.owner_session_id != session_id);
     }
 
-    pub async fn register_proxy(&self, name: &str, ptype: &str, session_id: u32, port: u16) {
+    /// 登记 proxy，返回统计键（后续 add_relay_bytes 用它定位）
+    pub async fn register_proxy(
+        &self,
+        session_id: u32,
+        name: &str,
+        ptype: &str,
+        port: u16,
+    ) -> String {
+        let key = Self::proxy_key(session_id, name);
         let info = ProxyInfo {
             proxy_name: name.to_string(),
             proxy_type: ptype.to_string(),
@@ -73,13 +92,15 @@ impl DashboardState {
             bytes_in: 0,
             bytes_out: 0,
         };
-        self.proxies.write().await.insert(name.to_string(), info);
+        self.proxies.write().await.insert(key.clone(), info);
+        key
     }
 
-    pub async fn add_relay_bytes(&self, proxy_name: &str, bytes_in: u64, bytes_out: u64) {
+    /// 按统计键累加流量（键由 [`Self::register_proxy`] / [`Self::proxy_key`] 生成）
+    pub async fn add_relay_bytes(&self, proxy_key: &str, bytes_in: u64, bytes_out: u64) {
         self.total_bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
         self.total_bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
-        if let Some(p) = self.proxies.write().await.get_mut(proxy_name) {
+        if let Some(p) = self.proxies.write().await.get_mut(proxy_key) {
             p.bytes_in += bytes_in;
             p.bytes_out += bytes_out;
         }
@@ -97,5 +118,33 @@ impl DashboardState {
 
     pub async fn snapshot_proxies(&self) -> Vec<ProxyInfo> {
         self.proxies.read().await.values().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unregister_client_twice_does_not_underflow() {
+        let d = DashboardState::new();
+        d.register_client(1, "c1").await;
+        d.unregister_client(1).await;
+        d.unregister_client(1).await;
+        assert_eq!(d.active_connections.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn same_proxy_name_in_two_sessions_is_isolated() {
+        let d = DashboardState::new();
+        let k1 = d.register_proxy(1, "web", "tcp", 6001).await;
+        let k2 = d.register_proxy(2, "web", "tcp", 6002).await;
+        assert_ne!(k1, k2);
+        d.add_relay_bytes(&k1, 10, 0).await;
+        let proxies = d.snapshot_proxies().await;
+        let p1 = proxies.iter().find(|p| p.owner_session_id == 1).unwrap();
+        let p2 = proxies.iter().find(|p| p.owner_session_id == 2).unwrap();
+        assert_eq!(p1.bytes_in, 10);
+        assert_eq!(p2.bytes_in, 0);
     }
 }

@@ -58,8 +58,11 @@ async fn test_e2e_socks_proxy() {
             let (stream, _) = server_listener.accept().await.unwrap();
             let yamux = YamuxServerConnection::new(stream);
             server_ready_tx.send(()).await.unwrap();
-            let _ =
-                linkerd_server::handle_session(yamux, Some(&token), None, None, None, None).await;
+            let _ = linkerd_server::handle_session(
+                yamux,
+                linkerd_server::SessionOptions { token: Some(token.clone()), ..Default::default() },
+            )
+            .await;
         }
     });
 
@@ -84,6 +87,24 @@ async fn test_e2e_socks_proxy() {
 
     let target_host = "127.0.0.1";
     let target_port = echo_addr.port();
+
+    // 先注册 socks proxy：server 只允许本会话注册过 socks proxy 的出站请求
+    ctrl.send(&Message {
+        session_id,
+        payload: Some(Payload::NewProxyReq(linkerd_protocol::NewProxyRequest {
+            proxy_name: "test-socks".into(),
+            proxy_type: "socks".into(),
+            config: Default::default(),
+            request_id: 1,
+        })),
+    })
+    .await
+    .unwrap();
+    let reg: Message = ctrl.recv().await.unwrap();
+    match reg.payload {
+        Some(Payload::NewProxyResp(r)) => assert!(r.success, "socks register failed: {}", r.error),
+        other => panic!("expected NewProxyResp, got {:?}", other),
+    }
 
     let mut socks_stream = yamux_client.open_stream().await.unwrap();
     let mut framed = FramedStream::new(socks_stream);

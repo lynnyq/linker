@@ -127,11 +127,13 @@ pub(crate) struct SessionArgs {
     pub is_server: bool,
     pub inbound: mpsc::Receiver<Bytes>,
     pub established_tx: Option<oneshot::Sender<crate::LinkerResult<()>>>,
+    pub reader_task: Option<JoinHandle<()>>,
 }
 
 /// 启动会话 task，返回上层流与驱动句柄
 pub(crate) fn spawn_session(args: SessionArgs) -> (UdpStream, JoinHandle<crate::LinkerResult<()>>) {
-    let SessionArgs { socket, peer, conn_id, cfg, is_server, inbound, established_tx } = args;
+    let SessionArgs { socket, peer, conn_id, cfg, is_server, inbound, established_tx, reader_task } =
+        args;
     let (deliver_tx, read_rx) = mpsc::channel::<Bytes>(DELIVER_QUEUE);
     let (write_tx, write_rx) = mpsc::channel::<Bytes>(WRITE_QUEUE);
     let write_wake = Arc::new(Mutex::new(None));
@@ -162,6 +164,7 @@ pub(crate) fn spawn_session(args: SessionArgs) -> (UdpStream, JoinHandle<crate::
         established: false,
         established_tx,
         inbound,
+        reader_task,
         deliver_tx,
         deliver_capacity: DELIVER_QUEUE,
         deliver_pending: VecDeque::new(),
@@ -267,6 +270,7 @@ struct Session {
     keepalive_ms: u64,
 
     inbound: mpsc::Receiver<Bytes>,
+    reader_task: Option<JoinHandle<()>>,
     deliver_tx: mpsc::Sender<Bytes>,
     deliver_capacity: usize,
     deliver_pending: VecDeque<Bytes>,
@@ -307,21 +311,36 @@ struct Session {
     last_metrics_fec: u64,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader_task.take() {
+            reader.abort();
+        }
+    }
+}
+
 impl Session {
     async fn run(mut self) -> crate::LinkerResult<()> {
         self.pump(self.now).await?;
+        let mut inbound_open = true;
         loop {
             let deadline = self.next_deadline();
             let deliver_tx = self.deliver_tx.clone();
             tokio::select! {
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
-                pkt = self.inbound.recv() => {
+                pkt = self.inbound.recv(), if inbound_open => {
                     match pkt {
                         Some(pkt) => {
                             self.handle_datagram(pkt).await;
                             self.wake_writer();
                         }
-                        None => break,
+                        None => {
+                            inbound_open = false;
+                            // stream Drop 会中止 reader；已建连会话仍需继续发送 FIN。
+                            if !self.established {
+                                break;
+                            }
+                        }
                     }
                 }
                 chunk = self.write_rx.recv(), if !self.write_done => {
@@ -383,9 +402,6 @@ impl Session {
         // 窗口受限时周期性重算，保证接收缓冲排空后能及时通告新窗口
         if self.last_advertised_window < self.cfg.window {
             d = d.min(now + Duration::from_millis(20));
-        }
-        if !self.deliver_pending.is_empty() {
-            d = d.min(now);
         }
         d.max(now)
     }

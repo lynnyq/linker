@@ -85,6 +85,7 @@ uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"
 rand = "0.9"
 base64 = "0.22"
+socket2 = "0.6"
 
 # NAT traversal
 stun = "0.17"

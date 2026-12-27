@@ -35,7 +35,10 @@ pub type OpenSender =
 #[derive(Clone)]
 pub struct RouteEntry {
     pub session_id: u32,
+    pub client_id: String,
     pub proxy_name: String,
+    /// 流量统计键（`session:proxy`）
+    pub stats_key: String,
     pub open_tx: OpenSender,
 }
 
@@ -50,12 +53,27 @@ impl HttpRouteTableV2 {
         Self::default()
     }
 
-    pub async fn add(&self, host: &str, entry: RouteEntry) {
+    /// 注册 host 路由。
+    ///
+    /// 同一个 host 只允许一个 client 占用：被别的 client 占着时返回 `Err`，
+    /// 而不是静默覆盖（否则后者会悄悄劫持前者的域名流量）。
+    pub async fn add(&self, host: &str, entry: RouteEntry) -> Result<(), String> {
         let session_id = entry.session_id;
         let proxy_name = entry.proxy_name.clone();
         let mut w = self.inner.write().await;
-        w.insert(host.to_ascii_lowercase(), entry);
+        let key = host.to_ascii_lowercase();
+        if let Some(existing) = w.get(&key)
+            && existing.session_id != session_id
+            && existing.client_id != entry.client_id
+        {
+            return Err(format!(
+                "host '{host}' already registered by another client (session {}, proxy '{}')",
+                existing.session_id, existing.proxy_name
+            ));
+        }
+        w.insert(key, entry);
         info!(host, session_id, proxy_name, "http route registered");
+        Ok(())
     }
 
     pub async fn remove(&self, host: &str) {
@@ -77,14 +95,14 @@ impl HttpRouteTableV2 {
         removed
     }
 
-    /// 移除某个 proxy_name 对应的所有 host 路由
-    pub async fn remove_by_proxy(&self, proxy_name: &str) -> usize {
+    /// 只移除本会话的某个 proxy 对应的 host 路由（同名 proxy 不会被误删）
+    pub async fn remove_by(&self, session_id: u32, proxy_name: &str) -> usize {
         let mut w = self.inner.write().await;
         let before = w.len();
-        w.retain(|_, e| e.proxy_name != proxy_name);
+        w.retain(|_, e| !(e.session_id == session_id && e.proxy_name == proxy_name));
         let removed = before - w.len();
         if removed > 0 {
-            info!(proxy_name, removed, "http route removed by proxy");
+            info!(session_id, proxy_name, removed, "http route removed by (session, proxy)");
         }
         removed
     }
@@ -125,6 +143,8 @@ pub async fn start_http_ingress(
             Ok(v) => v,
             Err(e) => {
                 warn!("ingress accept error: {e}");
+                // 持续性错误（如 fd 耗尽）时避免忙等打满 CPU
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
@@ -178,22 +198,41 @@ async fn handle_http_connection(
     };
 
     // 开 yamux outbound 给对应 session
-    let (req_tx, req_rx) = tokio::sync::oneshot::channel();
-    entry
-        .open_tx
-        .send(req_tx)
-        .await
-        .map_err(|_| linkerd_core::LinkerError::Yamux("yamux driver gone".into()))?;
-    let yamux_stream = req_rx
-        .await
-        .map_err(|_| linkerd_core::LinkerError::Yamux("driver dropped".into()))?
-        .map_err(|e: yamux::ConnectionError| linkerd_core::LinkerError::Yamux(e.to_string()))
-        .unwrap();
+    let yamux_stream = tokio::time::timeout(Duration::from_secs(10), async {
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+        entry
+            .open_tx
+            .send(req_tx)
+            .await
+            .map_err(|_| linkerd_core::LinkerError::Yamux("yamux driver gone".into()))?;
+        req_rx
+            .await
+            .map_err(|_| linkerd_core::LinkerError::Yamux("driver dropped".into()))?
+            .map_err(|e: yamux::ConnectionError| linkerd_core::LinkerError::Yamux(e.to_string()))
+    })
+    .await
+    .map_err(|_| linkerd_core::LinkerError::Yamux("open stream timeout".into()))??;
 
     info!(peer = %peer, host, proxy = %entry.proxy_name, "http ingress routing");
 
+    // 先告诉 client 这条流要转到哪个 proxy，之后才是裸 HTTP 字节
+    let mut framed = linkerd_protocol::framed::FramedStream::new(yamux_stream);
+    framed
+        .send(&linkerd_protocol::Message {
+            session_id: entry.session_id,
+            payload: Some(linkerd_protocol::message::Payload::TcpReq(
+                linkerd_protocol::TcpProxyRequest {
+                    connection_id: 0,
+                    target_proxy_name: entry.proxy_name.clone(),
+                    source_addr: peer.to_string(),
+                },
+            )),
+        })
+        .await?;
+
     // yamux = 客户端侧，ext_stream = 外部 HTTP 用户 → 外部→隧道计为入站
-    let _ = relay_with_stats(yamux_stream, ext_stream, dashboard, &entry.proxy_name, false).await?;
+    let _ = relay_with_stats(framed.into_inner(), ext_stream, dashboard, &entry.stats_key, false)
+        .await?;
     Ok(())
 }
 

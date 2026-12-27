@@ -42,6 +42,14 @@ token = "your-secret-token-here"
 client_id = "my-macbook"
 # TLS 开关 (server 开了 tls_only 时需要)
 tls_enable = false
+# ca_file = "ca.pem"           # 自签 CA / mTLS 时配置
+# insecure = false             # 仅开发：true 跳过全部证书校验并忽略 ca_file
+# cert_file = "client.pem"     # mTLS 客户端证书，需与 key_file 成对
+# key_file = "client.key"
+# 隧道传输方式：tcp（默认）/ udp；server 必须同时启用 UDP transport
+# transport = "udp"
+# server 的 bind_udp_port 与 bind_port 不同号时，这里必须填相同端口
+# udp_port = 7001
 
 # ---- 代理列表 ----
 # 格式: [[proxies]] 多个
@@ -61,21 +69,96 @@ local_ip = "127.0.0.1"
 local_port = 22
 remote_port = 6022
 
+# ---- UDP 代理（remote_port 省略时由 server 自动分配）----
+# [[proxies]]
+# name = "dns"
+# type = "udp"
+# local_ip = "127.0.0.1"
+# local_port = 53
+# remote_port = 15353
+
 [[proxies]]
 name = "api-vhost"
 type = "http"
 local_ip = "127.0.0.1"
 local_port = 3000
-# HTTP 专用: 自定义域名 (server 按 Host 路由)
+# HTTP 专用: 自定义域名 (server 按 Host 路由，共享 [common] http_ingress_port，默认 8080)
 custom_domains = ["api.yourdomain.com", "api.local"]
 
+# ---- STCP: 不暴露端口的私密隧道 ----
+# owner 侧（持有后端服务）
 [[proxies]]
 name = "secret-stcp"
 type = "stcp"
-# STCP 用 secret_key 做匹配 (server 开端口，另一个 client 用同样 secret_key 连入)
+role = "server"            # 默认值，可省略
 secret_key = "my-secret-key-abc123"
-local_ip = "127.0.0.1"
+local_ip = "127.0.0.1"     # owner: 后端地址
 local_port = 5432
+
+# visitor 侧（另一台机器上访问 owner 的后端）
+# [[proxies]]
+# name = "secret-stcp"
+# type = "stcp"
+# role = "visitor"
+# secret_key = "my-secret-key-abc123"
+# local_ip = "127.0.0.1"   # visitor: 本地监听地址
+# local_port = 15432
+
+# ---- XTCP: 先尝试 UDP 打洞（P2P），失败自动回退 STCP relay ----
+# [[proxies]]
+# name = "nas-xtcp"
+# type = "xtcp"
+# role = "server"
+# secret_key = "another-secret-456"
+# local_ip = "127.0.0.1"
+# local_port = 5000
+
+# XTCP visitor 侧（另一台机器）：name/secret_key 必须与 owner 一致
+# [[proxies]]
+# name = "nas-xtcp"
+# type = "xtcp"
+# role = "visitor"
+# secret_key = "another-secret-456"
+# local_ip = "127.0.0.1"
+# local_port = 15000
+
+# ---- SOCKS5: client 本地监听，server 负责出站 ----
+# 默认拒绝回环/私网/链路本地目标，需要放行时在 server 配 socks_allowed_cidrs
+# [[proxies]]
+# name = "socks5"
+# type = "socks"
+# local_ip = "127.0.0.1"
+# local_port = 1080
+# username = "optional-user"     # 可选；密码复用 secret_key
+# secret_key = "socks-password"
+
+# 单个 proxy 独立走 UDP（会与默认 TCP 会话并存）
+# [[proxies]]
+# name = "rdp-over-udp"
+# type = "tcp"
+# local_ip = "127.0.0.1"
+# local_port = 3389
+# remote_port = 13389
+# transport = "udp"
+
+# ---- UDP 隧道参数（common 或 proxy 使用 UDP 时生效）----
+# [transport.udp]
+# mtu = 1200
+# window = 4194304
+# keepalive_ms = 15000
+# handshake_timeout_ms = 5000
+# fallback_to_tcp = true       # UDP 建链失败时回退 TCP
+#
+# [transport.udp.fec]
+# enabled = false
+# data_shards = 8
+# parity_shards = 2
+# adaptive = true
+#
+# [transport.udp.pacing]
+# enabled = false
+# max_rate_mbps = 100
+# gain = 1.25
 "#
 }
 

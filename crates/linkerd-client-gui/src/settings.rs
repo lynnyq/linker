@@ -37,7 +37,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            theme: "system".into(),
+            theme: "dark".into(),
             close_to_tray: true,
             notifications: true,
             autostart: false,
