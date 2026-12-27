@@ -328,8 +328,8 @@ server_addr = "your-server.com"
 server_port = 7000
 token = "your-secret-token"
 
-# 可选
-# client_id = "my-macbook"       # 用于 Dashboard 识别
+# 可选（使用 HTTP 代理时必填）
+client_id = "my-macbook"         # 用于 Dashboard 识别；HTTP 代理必须配置，防止域名被其他客户端劫持
 # tls_enable = true               # Server 开了 tls_only 时必须开
 # ca_file = "/etc/linkerd/ca.pem"  # 自签证书时需要
 # insecure = true                 # 开发时跳过证书验证（生产别用）
@@ -604,7 +604,12 @@ admin.yourdomain.com  →  你的 server IP
 
 ### 配置示例
 
+> **注意**：使用 HTTP 代理时，必须在 `[common]` 中配置 `client_id`。服务端会拒绝未配置 `client_id` 的 HTTP 代理注册，以防止同域名被其他客户端静默劫持。
+
 ```toml
+[common]
+client_id = "my-client"
+
 # Proxy 1: API 服务
 [[proxies]]
 name = "api"
@@ -669,7 +674,7 @@ Linker 的 HTTP 代理只从**明文 HTTP** 中读取 Host 头，不做 SNI 路�
 
 ### 端口冲突说明
 
-HTTP ingress 默认监听 **8080**，可在 server 的 `[common]` 中通过 `http_ingress_port` 修改。ingress 是在首个 HTTP proxy 注册时启动的；端口被占用时会在 server 日志中报错，需要换端口后重启 client 触发重新注册。
+HTTP ingress 默认监听 **8080**，可在 server 的 `[common]` 中通过 `http_ingress_port` 修改。ingress 是在首个 HTTP proxy 注册时启动的；端口被占用时注册会失败并把原因回执给客户端，客户端随后按现有重连机制自动重试，无需人工重启。
 
 ```bash
 # 检查默认端口占用（改过配置就换成实际端口）

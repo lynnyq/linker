@@ -156,12 +156,19 @@ pub async fn handle_session(
     }
 
     let session_id = next_session_id();
+    // 取消信号在握手响应之前登记：新会话抢先 claim 时旧会话能被立刻取消
+    let cancel = CancellationToken::new();
+    opts.shared.lock().expect("shared state poisoned").add_session(session_id, cancel.clone());
+
     let resp = HandshakeResponse {
         session_id,
         server_capabilities: opts.capabilities.clone(),
         error: String::new(),
     };
-    control.send(&resp).await?;
+    if let Err(e) = control.send(&resp).await {
+        opts.shared.lock().expect("shared state poisoned").remove_session(session_id);
+        return Err(e);
+    }
     info!(session_id, client_id = %hs_req.client_id, "handshake ok");
 
     if let Some(d) = &opts.dashboard {
@@ -169,10 +176,6 @@ pub async fn handle_session(
         metrics::gauge!(linkerd_core::metrics::names::SERVER_CLIENTS_CONNECTED)
             .set(d.active_connections.load(std::sync::atomic::Ordering::Relaxed) as f64);
     }
-
-    // 登记本会话的取消信号：同一客户端重连时，新会话注册同名 proxy 会触发它
-    let cancel = CancellationToken::new();
-    opts.shared.lock().expect("shared state poisoned").add_session(session_id, cancel.clone());
 
     let ctx = SessionCtx {
         session_id,
@@ -390,13 +393,14 @@ async fn register_proxy(ctx: &SessionCtx, req: &NewProxyRequest) -> LinkerResult
                 session_id: ctx.session_id,
                 client_id: ctx.client_id.clone(),
                 proxy_name: req.proxy_name.clone(),
-                remote_port: parse_remote_port(req),
+                remote_port: parse_remote_port(req)?,
                 open_tx: ctx.open_tx.clone(),
                 dashboard: ctx.dashboard.clone(),
                 stats_key: key,
                 shared: ctx.shared.clone(),
                 session_limit: ctx.udp_session_limit,
                 session_idle: ctx.udp_session_idle,
+                bind_addr: ctx.http_bind_addr.clone(),
             })
             .await?;
             (port, String::new())
@@ -407,11 +411,12 @@ async fn register_proxy(ctx: &SessionCtx, req: &NewProxyRequest) -> LinkerResult
                 session_id: ctx.session_id,
                 client_id: ctx.client_id.clone(),
                 proxy_name: req.proxy_name.clone(),
-                remote_port: parse_remote_port(req),
+                remote_port: parse_remote_port(req)?,
                 open_tx: ctx.open_tx.clone(),
                 dashboard: ctx.dashboard.clone(),
                 stats_key: key,
                 shared: ctx.shared.clone(),
+                bind_addr: ctx.http_bind_addr.clone(),
             })
             .await?;
             (port, String::new())
@@ -456,8 +461,18 @@ fn require_secret(req: &NewProxyRequest) -> LinkerResult<String> {
     Ok(secret)
 }
 
-fn parse_remote_port(req: &NewProxyRequest) -> u16 {
-    req.config.get("remote_port").and_then(|s| s.parse().ok()).unwrap_or(0)
+fn parse_remote_port(req: &NewProxyRequest) -> LinkerResult<u16> {
+    match req.config.get("remote_port") {
+        None => {
+            Err(LinkerError::Proxy(format!("proxy '{}': remote_port is required", req.proxy_name)))
+        }
+        Some(s) => s.parse::<u16>().map_err(|e| {
+            LinkerError::Proxy(format!(
+                "proxy '{}': invalid remote_port '{}': {}",
+                req.proxy_name, s, e
+            ))
+        }),
+    }
 }
 
 async fn register_http(
@@ -465,6 +480,12 @@ async fn register_http(
     req: &NewProxyRequest,
     stats_key: String,
 ) -> LinkerResult<String> {
+    if ctx.client_id.is_empty() {
+        return Err(LinkerError::Proxy(format!(
+            "HTTP proxy '{}': [common] client_id must be configured to prevent domain hijacking",
+            req.proxy_name
+        )));
+    }
     let routes = ctx
         .http_routes
         .clone()
@@ -508,7 +529,7 @@ async fn register_http(
         ctx.dashboard.clone(),
         &ctx.http_bind_addr,
         ctx.http_ingress_port,
-    );
+    )?;
     Ok(domains[0].clone())
 }
 
@@ -527,9 +548,11 @@ fn close_proxy(ctx: &SessionCtx, proxy_name: &str) {
             routes.remove_by(ctx.session_id, &name).await;
         });
     }
-    // 3. STCP owner + XTCP NAT
+    // 3. STCP owner + XTCP NAT + UDP 注册表 + proxy_claims
     let mut state = ctx.shared.lock().expect("shared state poisoned");
     state.stcp_remove_proxy(ctx.session_id, proxy_name);
+    state.udp.remove(&format!("{}:{}", ctx.session_id, proxy_name));
+    state.proxy_claims.retain(|key, sid| !(*sid == ctx.session_id && key.proxy_name == proxy_name));
     let keys: Vec<String> = state
         .xtcp_nat
         .iter()

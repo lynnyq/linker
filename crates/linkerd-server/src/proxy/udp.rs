@@ -34,6 +34,7 @@ pub struct UdpProxyArgs {
     pub session_limit: usize,
     /// 会话空闲回收时间
     pub session_idle: Duration,
+    pub bind_addr: String,
 }
 
 pub async fn setup(args: UdpProxyArgs) -> LinkerResult<u16> {
@@ -48,9 +49,11 @@ pub async fn setup(args: UdpProxyArgs) -> LinkerResult<u16> {
         shared,
         session_limit,
         session_idle,
+        bind_addr,
     } = args;
 
-    let socket = bind_socket(remote_port, session_id, &client_id, &proxy_name, &shared).await?;
+    let socket =
+        bind_socket(&bind_addr, remote_port, session_id, &client_id, &proxy_name, &shared).await?;
     let actual_port = socket.local_addr()?.port();
     let socket = Arc::new(socket);
 
@@ -88,14 +91,16 @@ pub async fn setup(args: UdpProxyArgs) -> LinkerResult<u16> {
         name_for_task,
         handle,
     );
-    if old.is_some() {
+    if let Some(old) = old {
         warn!(session_id, "replaced existing UDP listener for same proxy");
+        old.abort();
     }
 
     Ok(actual_port)
 }
 
 async fn bind_socket(
+    bind_addr: &str,
     port_needed: u16,
     session_id: u32,
     client_id: &str,
@@ -103,9 +108,9 @@ async fn bind_socket(
     shared: &Shared,
 ) -> LinkerResult<UdpSocket> {
     if port_needed == 0 {
-        return Ok(UdpSocket::bind("0.0.0.0:0").await?);
+        return Ok(UdpSocket::bind((bind_addr, 0)).await?);
     }
-    match UdpSocket::bind(("0.0.0.0", port_needed)).await {
+    match UdpSocket::bind((bind_addr, port_needed)).await {
         Ok(s) => Ok(s),
         Err(first) => {
             let taken = shared.lock().expect("shared state poisoned").take_over_udp_port(
@@ -120,7 +125,7 @@ async fn bind_socket(
             };
             warn!(port = port_needed, old_proxy = %old_proxy, "udp port held by stale session, retrying");
             tokio::time::sleep(Duration::from_millis(50)).await;
-            UdpSocket::bind(("0.0.0.0", port_needed))
+            UdpSocket::bind((bind_addr, port_needed))
                 .await
                 .map_err(|e| LinkerError::Proxy(format!("udp port {port_needed} bind failed: {e}")))
         }

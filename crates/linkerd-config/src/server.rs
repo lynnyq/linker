@@ -215,14 +215,32 @@ impl ServerConfig {
             })?;
         }
 
+        // ---- Dashboard 凭据成对校验 ----
+        match (&self.dashboard.user, &self.dashboard.password) {
+            (Some(u), Some(p)) => {
+                if u.is_empty() || p.is_empty() {
+                    return Err(LinkerError::Config(
+                        "dashboard.user and dashboard.password must not be empty".into(),
+                    ));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(LinkerError::Config(
+                    "dashboard.user and dashboard.password must be configured together".into(),
+                ));
+            }
+            _ => {}
+        }
+
         // ---- 端口冲突 ----
+        let dashboard_bind_conflict = self.dashboard.addr == self.common.bind_addr
+            || self.dashboard.addr == "0.0.0.0"
+            || self.common.bind_addr == "0.0.0.0";
         if self.dashboard.enabled {
             if self.dashboard.port == 0 {
                 return Err(LinkerError::Config("dashboard.port must not be 0".into()));
             }
-            if self.dashboard.port == self.common.bind_port
-                && self.dashboard.addr == self.common.bind_addr
-            {
+            if self.dashboard.port == self.common.bind_port && dashboard_bind_conflict {
                 return Err(LinkerError::Config(
                     "dashboard.port conflicts with common.bind_port".into(),
                 ));
@@ -232,19 +250,78 @@ impl ServerConfig {
             if self.metrics.port == 0 {
                 return Err(LinkerError::Config("metrics.port must not be 0".into()));
             }
-            if self.metrics.port == self.common.bind_port
-                && self.metrics.addr == self.common.bind_addr
-            {
+            let metrics_bind_conflict = self.metrics.addr == self.common.bind_addr
+                || self.metrics.addr == "0.0.0.0"
+                || self.common.bind_addr == "0.0.0.0";
+            if self.metrics.port == self.common.bind_port && metrics_bind_conflict {
                 return Err(LinkerError::Config(
                     "metrics.port conflicts with common.bind_port".into(),
                 ));
             }
-            if self.dashboard.enabled && self.metrics.port == self.dashboard.port {
+            let dashboard_metrics_conflict = self.dashboard.addr == self.metrics.addr
+                || self.dashboard.addr == "0.0.0.0"
+                || self.metrics.addr == "0.0.0.0";
+            if self.dashboard.enabled
+                && self.metrics.port == self.dashboard.port
+                && dashboard_metrics_conflict
+            {
                 return Err(LinkerError::Config(
                     "metrics.port conflicts with dashboard.port".into(),
                 ));
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_config() -> ServerConfig {
+        ServerConfig {
+            common: Common { bind_port: 7000, ..Common::default() },
+            transport: TransportSection::default(),
+            dashboard: DashboardConfig::default(),
+            metrics: MetricsConfig::default(),
+        }
+    }
+
+    #[test]
+    fn dashboard_credentials_must_be_paired() {
+        let mut cfg = base_config();
+        cfg.dashboard.user = Some("admin".into());
+        assert!(cfg.validate().is_err(), "only user must fail");
+
+        let mut cfg = base_config();
+        cfg.dashboard.password = Some("secret".into());
+        assert!(cfg.validate().is_err(), "only password must fail");
+
+        let mut cfg = base_config();
+        cfg.dashboard.user = Some(String::new());
+        cfg.dashboard.password = Some("secret".into());
+        assert!(cfg.validate().is_err(), "empty user must fail");
+
+        let mut cfg = base_config();
+        cfg.dashboard.user = Some("admin".into());
+        cfg.dashboard.password = Some(String::new());
+        assert!(cfg.validate().is_err(), "empty password must fail");
+
+        let mut cfg = base_config();
+        cfg.dashboard.user = Some("admin".into());
+        cfg.dashboard.password = Some("secret".into());
+        if let Err(e) = cfg.validate() {
+            panic!("paired credentials must pass, got: {e}");
+        }
+    }
+
+    #[test]
+    fn wildcard_addr_counts_as_port_conflict() {
+        let mut cfg = base_config();
+        cfg.common.bind_addr = "127.0.0.1".into();
+        cfg.common.bind_port = 7000;
+        cfg.dashboard.addr = "0.0.0.0".into();
+        cfg.dashboard.port = 7000;
+        assert!(cfg.validate().is_err(), "0.0.0.0 dashboard conflicts with 127.0.0.1 bind");
     }
 }

@@ -398,7 +398,14 @@ async fn port_cannot_be_stolen_by_another_client() {
     let mut b = connect(addr, "client-b").await;
     let mut a2 = connect(addr, "client-a").await;
 
-    let first = register(&mut a, "web", "tcp", HashMap::new(), 1).await;
+    let first = register(
+        &mut a,
+        "web",
+        "tcp",
+        [("remote_port".to_string(), "0".to_string())].into_iter().collect(),
+        1,
+    )
+    .await;
     assert!(first.success, "initial register failed: {}", first.error);
     let port = first.remote_port;
     assert!(port > 0);
@@ -422,10 +429,30 @@ async fn port_cannot_be_stolen_by_another_client() {
 async fn same_client_reconnect_reaps_stale_session() {
     let addr = spawn_server().await;
     let mut old = connect(addr, "reconnect-client").await;
-    assert!(register(&mut old, "web", "tcp", HashMap::new(), 1).await.success);
+    assert!(
+        register(
+            &mut old,
+            "web",
+            "tcp",
+            [("remote_port".to_string(), "0".to_string())].into_iter().collect(),
+            1
+        )
+        .await
+        .success
+    );
 
     let mut new = connect(addr, "reconnect-client").await;
-    assert!(register(&mut new, "web", "tcp", HashMap::new(), 2).await.success);
+    assert!(
+        register(
+            &mut new,
+            "web",
+            "tcp",
+            [("remote_port".to_string(), "0".to_string())].into_iter().collect(),
+            2
+        )
+        .await
+        .success
+    );
 
     // 旧会话被判定为重连残留：服务端主动关闭它的控制流
     let closed = timeout(Duration::from_secs(5), async {
@@ -457,8 +484,28 @@ async fn different_clients_do_not_reap_each_other() {
     let addr = spawn_server().await;
     let mut a = connect(addr, "client-x").await;
     let mut b = connect(addr, "client-y").await;
-    assert!(register(&mut a, "web", "tcp", HashMap::new(), 1).await.success);
-    assert!(register(&mut b, "web", "tcp", HashMap::new(), 2).await.success);
+    assert!(
+        register(
+            &mut a,
+            "web",
+            "tcp",
+            [("remote_port".to_string(), "0".to_string())].into_iter().collect(),
+            1
+        )
+        .await
+        .success
+    );
+    assert!(
+        register(
+            &mut b,
+            "web",
+            "tcp",
+            [("remote_port".to_string(), "0".to_string())].into_iter().collect(),
+            2
+        )
+        .await
+        .success
+    );
 
     a.ctrl
         .send(&Message {

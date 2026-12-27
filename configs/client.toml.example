@@ -10,7 +10,8 @@ server_port = 7000
 # insecure = false                      # 仅开发：true 会跳过所有证书校验并忽略 ca_file
 # cert_file = "/etc/linkerd/client.pem" # mTLS 客户端证书，需与 key_file 成对
 # key_file = "/etc/linkerd/client.key"
-# client_id = "my-machine-01"
+# client_id 用于 Dashboard 识别；使用 HTTP 代理时必须配置，防止域名被其他客户端劫持
+client_id = "my-machine-01"
 
 # 隧道传输方式（默认 tcp；必须与 server 一致才能走 UDP）
 # 可选值 tcp | udp；udp 握手失败会自动回退 TCP

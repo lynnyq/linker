@@ -47,6 +47,8 @@ pub struct SessionHooks {
     pub stats: Option<DashboardState>,
     /// 取消信号
     pub cancel: Option<CancellationToken>,
+    /// 测试连接时跳过本地监听器，避免与正式会话抢端口
+    pub skip_local_listeners: bool,
 }
 
 /// 连接控制器：GUI 侧持有，负责启动/停止会话
@@ -96,6 +98,37 @@ impl SessionController {
             events: Some(self.inner.events.clone()),
             stats: Some(self.inner.stats.clone()),
             cancel: Some(token),
+            skip_local_listeners: false,
+        };
+        let session = ClientSession::with_hooks(config, hooks);
+
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            let result = session.run().await;
+            if let Err(e) = &result {
+                warn!("session ended: {e}");
+            }
+            inner.running.store(false, Ordering::SeqCst);
+            let _ = inner.events.send(SessionEvent::Stopped);
+        });
+        *self.inner.handle.lock().await = Some(handle);
+        Ok(())
+    }
+
+    /// 启动测试会话：与 `start` 相同，但不启动本地监听器
+    pub async fn start_probe(&self, config: ClientConfig) -> LinkerResult<()> {
+        if self.inner.running.swap(true, Ordering::SeqCst) {
+            return Err(LinkerError::Config("session already running".into()));
+        }
+
+        let token = CancellationToken::new();
+        *self.inner.cancel.lock().await = token.clone();
+
+        let hooks = SessionHooks {
+            events: Some(self.inner.events.clone()),
+            stats: Some(self.inner.stats.clone()),
+            cancel: Some(token),
+            skip_local_listeners: true,
         };
         let session = ClientSession::with_hooks(config, hooks);
 
@@ -180,7 +213,7 @@ pub async fn test_connection(config: ClientConfig, timeout: Duration) -> ProbeRe
     let controller = SessionController::new();
     let mut rx = controller.subscribe();
 
-    if let Err(e) = controller.start(config).await {
+    if let Err(e) = controller.start_probe(config).await {
         return ProbeReport {
             error: Some(e.to_string()),
             elapsed_ms: started.elapsed().as_millis() as u64,

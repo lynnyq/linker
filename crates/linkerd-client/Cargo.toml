@@ -33,6 +33,7 @@ serde_json = { workspace = true }
 linkerd-server = { path = "../linkerd-server" }
 linkerd-proxy-http = { path = "../linkerd-proxy-http" }
 yamux = "0.13"
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

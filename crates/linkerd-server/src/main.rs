@@ -153,7 +153,7 @@ async fn main() -> anyhow::Result<()> {
         let state = dashboard_state.clone();
         info!(
             bind = %format!("{}:{}", cfg.dashboard.addr, cfg.dashboard.port),
-            auth = cfg.dashboard.user.is_some(),
+            auth = cfg.dashboard.user.is_some() && cfg.dashboard.password.is_some(),
             "dashboard starting"
         );
         tokio::spawn(async move {
@@ -175,19 +175,23 @@ async fn main() -> anyhow::Result<()> {
 
     // ---- Server main loop ----
     let shutdown_signal = server.shutdown_signal();
+    let run = server.run();
+    tokio::pin!(run);
     tokio::select! {
-        res = server.run() => {
+        res = &mut run => {
             if let Err(e) = res {
                 tracing::error!("server error: {e}");
             }
         }
         _ = tokio::signal::ctrl_c() => {
-            info!("shutting down (Ctrl+C)...");
+            info!("shutdown signal received, draining sessions...");
             shutdown_signal.notify_waiters();
+            if let Err(e) = run.await {
+                tracing::error!("server drain error: {e}");
+            }
         }
     }
 
-    // 如果 Ctrl+C 触发了但 run() 还没返回（在 30s sleep），等它自然返回
     info!("bye");
     Ok(())
 }

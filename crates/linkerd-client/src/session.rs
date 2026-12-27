@@ -1,9 +1,9 @@
 //! 会话层：握手 + 心跳 + inbound 数据流分发
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -126,7 +126,12 @@ pub async fn run_main_loop(mut args: MainLoopArgs) -> LinkerResult<()> {
                     })),
                 };
                 match timeout(HEARTBEAT_TIMEOUT, args.control.send(&hb)).await {
-                    Ok(Ok(())) => pending_since = Some(Instant::now()),
+                    Ok(Ok(())) => {
+                        // 只记录首个未确认心跳的发送时间，避免后续心跳反复重置计时
+                        if pending_since.is_none() {
+                            pending_since = Some(Instant::now());
+                        }
+                    }
                     Ok(Err(e)) => {
                         warn!("heartbeat send failed: {e}");
                         return Err(e);
@@ -182,5 +187,65 @@ async fn wait_cancelled(cancel: Option<&CancellationToken>) {
     match cancel {
         Some(token) => token.cancelled().await,
         None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkerd_yamux::{YamuxClientConnection, YamuxServerConnection};
+    use tokio::io::duplex;
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_ack_timeout_triggers_disconnect() {
+        let (client_io, server_io) = duplex(4096);
+        let mut client = YamuxClientConnection::new(client_io);
+        let mut server = YamuxServerConnection::new(server_io);
+
+        // 服务端接受控制流并持续读取心跳，但不回 ACK
+        let server_task = tokio::spawn(async move {
+            let stream = server.accept_stream().await.unwrap();
+            let mut framed = FramedStream::new(stream);
+            while framed.recv::<Message>().await.is_ok() {
+                // 不回 HeartbeatAck
+            }
+        });
+
+        let control_stream = client.open_stream().await.unwrap();
+        let control = FramedStream::new(control_stream);
+
+        let main_loop = tokio::spawn(async move {
+            run_main_loop(MainLoopArgs {
+                yamux: client,
+                control,
+                session_id: 1,
+                registry: Arc::new(crate::ProxyRegistry::default()),
+                stats: None,
+                cancel: None,
+                udp_cfg: linkerd_transport_udp::UdpTransportConfig::default(),
+            })
+            .await
+        });
+
+        // 让主循环开始并发出第一次心跳
+        tokio::task::yield_now().await;
+
+        // 分步推进时间；每个心跳周期都给主循环运行机会
+        for _ in 0..5 {
+            tokio::time::advance(HEARTBEAT_INTERVAL).await;
+            tokio::task::yield_now().await;
+            if main_loop.is_finished() {
+                break;
+            }
+        }
+        // 再推进一秒确保越过 90s 超时边界
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+
+        let result = main_loop.await.unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("heartbeat ack timeout"));
+
+        server_task.abort();
     }
 }

@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use linkerd_core::{DashboardState, LinkerResult};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tracing::warn;
 
 /// relay 双向转发的 buffer 大小
 /// 高延迟链路上 tokio 默认 8KB buffer 会导致 syscall 频繁 + RTT 级延迟
@@ -66,8 +65,8 @@ where
 ///   - 入站 = 外部 → 隧道
 ///   - 出站 = 隧道 → 外部
 pub async fn relay_with_stats<A, B>(
-    mut a: A,
-    mut b: B,
+    a: A,
+    b: B,
     dashboard: Option<DashboardState>,
     proxy_name: &str,
     inbound_is_a: bool,
@@ -76,57 +75,71 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut a_read, mut a_write) = tokio::io::split(&mut a);
-    let (mut b_read, mut b_write) = tokio::io::split(&mut b);
+    let (a_read, a_write) = tokio::io::split(a);
+    let (b_read, b_write) = tokio::io::split(b);
 
     // 双向字节计数器：copy task 每读一次就累加，供 Dashboard 周期读取
     let ab_counter = Arc::new(AtomicU64::new(0));
     let ba_counter = Arc::new(AtomicU64::new(0));
 
-    let ab = copy_with_buffer(&mut a_read, &mut b_write, RELAY_BUFFER_SIZE, Some(&ab_counter));
-    let ba = copy_with_buffer(&mut b_read, &mut a_write, RELAY_BUFFER_SIZE, Some(&ba_counter));
+    let ab_counter_task = ab_counter.clone();
+    let ba_counter_task = ba_counter.clone();
+
+    // 每个方向在读到 EOF 后主动 shutdown 对端写半部，传播半关闭；
+    // 反方向继续转发，直到它也 EOF 或出错。
+    let ab = async move {
+        let mut ar = a_read;
+        let mut bw = b_write;
+        let n =
+            copy_with_buffer(&mut ar, &mut bw, RELAY_BUFFER_SIZE, Some(&ab_counter_task)).await?;
+        bw.shutdown().await?;
+        Ok::<u64, std::io::Error>(n)
+    };
+    let ba = async move {
+        let mut br = b_read;
+        let mut aw = a_write;
+        let n =
+            copy_with_buffer(&mut br, &mut aw, RELAY_BUFFER_SIZE, Some(&ba_counter_task)).await?;
+        aw.shutdown().await?;
+        Ok::<u64, std::io::Error>(n)
+    };
 
     let mut last_ab = 0u64;
     let mut last_ba = 0u64;
 
-    // 用独立作用域包住 copies，保证 copy future 在这里 drop，
-    // 释放 a_write / b_write 的可变借用后才能做 shutdown。
-    let relay_res: std::io::Result<(u64, u64)> = {
-        let copies = async {
-            tokio::pin!(ab, ba);
-            tokio::select! {
-                ab_res = &mut ab => {
-                    let ab_bytes = ab_res?;
-                    // 正常 EOF 只关闭一个方向，继续转发反方向的剩余数据。
-                    let ba_bytes = ba.await?;
-                    Ok((ab_bytes, ba_bytes))
-                }
-                ba_res = &mut ba => {
-                    let ba_bytes = ba_res?;
-                    let ab_bytes = ab.await?;
-                    Ok((ab_bytes, ba_bytes))
-                }
+    let copies = async {
+        tokio::pin!(ab, ba);
+        tokio::select! {
+            ab_res = &mut ab => {
+                let ab_bytes = ab_res?;
+                let ba_bytes = ba.await?;
+                Ok((ab_bytes, ba_bytes))
             }
-        };
-        tokio::pin!(copies);
-        match &dashboard {
-            Some(d) => {
-                let mut ticker = tokio::time::interval(Duration::from_secs(1));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        res = &mut copies => break res,
-                        _ = ticker.tick() => {
-                            report_relay_delta(
-                                d, proxy_name, &ab_counter, &ba_counter,
-                                &mut last_ab, &mut last_ba, inbound_is_a,
-                            ).await;
-                        }
+            ba_res = &mut ba => {
+                let ba_bytes = ba_res?;
+                let ab_bytes = ab.await?;
+                Ok((ab_bytes, ba_bytes))
+            }
+        }
+    };
+    tokio::pin!(copies);
+    let relay_res: std::io::Result<(u64, u64)> = match &dashboard {
+        Some(d) => {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    res = &mut copies => break res,
+                    _ = ticker.tick() => {
+                        report_relay_delta(
+                            d, proxy_name, &ab_counter, &ba_counter,
+                            &mut last_ab, &mut last_ba, inbound_is_a,
+                        ).await;
                     }
                 }
             }
-            None => copies.await,
         }
+        None => copies.await,
     };
 
     // 收尾：把最后一次 tick 之后产生的字节补齐，避免漏统计
@@ -144,14 +157,6 @@ where
     }
 
     let (ab, ba) = relay_res?;
-
-    // 兜底 shutdown 两端写端（正常情况下对端已 EOF）
-    if let Err(e) = a_write.shutdown().await {
-        warn!("relay a_write shutdown error: {e}");
-    }
-    if let Err(e) = b_write.shutdown().await {
-        warn!("relay b_write shutdown error: {e}");
-    }
 
     // Prometheus metrics 打点
     metrics::counter!(linkerd_core::metrics::names::RELAY_BYTES_TOTAL).increment(ab + ba);
@@ -222,7 +227,7 @@ mod tests {
     use super::*;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::ReadBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
     struct ReadError;
 
@@ -262,5 +267,39 @@ mod tests {
                 .await
                 .expect("a failed direction must not wait for the idle direction");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_half_close_propagates_eof() {
+        let (a_client, a_server) = tokio::io::duplex(1024);
+        let (b_client, b_server) = tokio::io::duplex(1024);
+
+        let relay_task = tokio::spawn(async move { relay(a_server, b_server).await });
+
+        let (mut a_read, mut a_write) = tokio::io::split(a_client);
+        let (mut b_read, mut b_write) = tokio::io::split(b_client);
+
+        a_write.write_all(b"hello").await.unwrap();
+        a_write.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 5];
+        b_read.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        let mut eof = [0u8; 1];
+        let n = b_read.read(&mut eof).await.unwrap();
+        assert_eq!(n, 0, "B must observe EOF after A shuts down");
+
+        b_write.write_all(b"world").await.unwrap();
+        b_write.shutdown().await.unwrap();
+
+        let mut resp = vec![0u8; 5];
+        a_read.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"world");
+        let n = a_read.read(&mut eof).await.unwrap();
+        assert_eq!(n, 0, "A must observe EOF after B shuts down");
+
+        let (ab, ba) = relay_task.await.unwrap().unwrap();
+        assert_eq!(ab, 5);
+        assert_eq!(ba, 5);
     }
 }

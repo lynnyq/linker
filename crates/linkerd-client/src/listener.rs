@@ -96,7 +96,14 @@ pub fn start_stcp_visitor(
         info!(proxy = %name, bind = %bind_addr, "STCP visitor listening");
 
         loop {
-            let (client, peer) = match listener.accept().await {
+            let accepted = match &cancel {
+                Some(token) => tokio::select! {
+                    _ = token.cancelled() => break,
+                    v = listener.accept() => v,
+                },
+                None => listener.accept().await,
+            };
+            let (client, peer) = match accepted {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(proxy = %name, error = %e, "STCP visitor accept error");
@@ -191,7 +198,14 @@ pub fn start_xtcp_visitor(
         info!(proxy = %name, bind = %bind_addr, "XTCP visitor listening");
 
         loop {
-            let (client, peer) = match listener.accept().await {
+            let accepted = match &cancel {
+                Some(token) => tokio::select! {
+                    _ = token.cancelled() => break,
+                    v = listener.accept() => v,
+                },
+                None => listener.accept().await,
+            };
+            let (client, peer) = match accepted {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(proxy = %name, error = %e, "XTCP visitor accept error");

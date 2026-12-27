@@ -176,19 +176,34 @@ impl ClientConfig {
                     proxy.name
                 )));
             }
-            if let Some(rp) = proxy.remote_port {
-                if rp == 0 {
-                    return Err(LinkerError::Config(format!(
-                        "proxy '{}': remote_port must not be 0",
-                        proxy.name
-                    )));
-                }
+            if matches!(ptype.as_str(), "tcp" | "udp" | "http" | "socks")
+                && proxy.local_ip.is_empty()
+            {
+                return Err(LinkerError::Config(format!(
+                    "proxy '{}': local_ip must not be empty",
+                    proxy.name
+                )));
             }
+            if ptype == "udp" {
+                proxy.local_ip.parse::<std::net::IpAddr>().map_err(|e| {
+                    LinkerError::Config(format!(
+                        "proxy '{}': invalid local_ip '{}': {}",
+                        proxy.name, proxy.local_ip, e
+                    ))
+                })?;
+            }
+            // remote_port = 0 显式表示让服务端分配随机端口；缺失时由服务端校验并报错
             if proxy.transport == Some(TransportMode::Udp) {
                 self.transport.udp.validate()?;
             }
             match ptype.as_str() {
                 "http" => {
+                    if self.common.client_id.as_deref().unwrap_or("").is_empty() {
+                        return Err(LinkerError::Config(format!(
+                            "proxy '{}': http proxy requires [common] client_id to be configured",
+                            proxy.name
+                        )));
+                    }
                     if proxy.custom_domains.is_empty() {
                         return Err(LinkerError::Config(format!(
                             "proxy '{}': http proxy requires custom_domains",
@@ -348,5 +363,58 @@ gain = 1.5
         let reparsed: ClientConfig = toml::from_str(&text).expect("reparse minimal");
         assert_eq!(reparsed.proxies[0].remote_port, Some(6000));
         assert!(reparsed.transport.is_default());
+    }
+
+    #[test]
+    fn http_proxy_requires_client_id() {
+        let mut cfg = ClientConfig {
+            common: Common {
+                server_addr: "127.0.0.1".into(),
+                server_port: 7000,
+                ..Common::default()
+            },
+            transport: TransportSection::default(),
+            proxies: vec![ProxyItem {
+                name: "web".into(),
+                proxy_type: "http".into(),
+                local_ip: "127.0.0.1".into(),
+                local_port: 8080,
+                remote_port: None,
+                custom_domains: vec!["example.com".into()],
+                secret_key: None,
+                username: None,
+                transport: None,
+                role: ProxyRole::Server,
+            }],
+        };
+        assert!(cfg.validate().is_err(), "http proxy without client_id must fail");
+
+        cfg.common.client_id = Some("client-1".into());
+        assert!(cfg.validate().is_ok(), "http proxy with client_id must pass");
+    }
+
+    #[test]
+    fn udp_proxy_requires_valid_local_ip() {
+        let cfg = ClientConfig {
+            common: Common {
+                server_addr: "127.0.0.1".into(),
+                server_port: 7000,
+                ..Common::default()
+            },
+            transport: TransportSection::default(),
+            proxies: vec![ProxyItem {
+                name: "dns".into(),
+                proxy_type: "udp".into(),
+                local_ip: "not-an-ip".into(),
+                local_port: 53,
+                remote_port: Some(5353),
+                custom_domains: Vec::new(),
+                secret_key: None,
+                username: None,
+                transport: None,
+                role: ProxyRole::Server,
+            }],
+        };
+        assert!(cfg.validate().is_err(), "udp proxy with invalid local_ip must fail");
     }
 }

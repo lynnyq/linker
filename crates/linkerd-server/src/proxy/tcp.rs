@@ -28,6 +28,7 @@ pub struct TcpProxyArgs {
     pub dashboard: Option<DashboardState>,
     pub stats_key: String,
     pub shared: Shared,
+    pub bind_addr: String,
 }
 
 /// 绑定端口并启动 listener，返回实际监听端口
@@ -41,9 +42,12 @@ pub async fn setup(args: TcpProxyArgs) -> LinkerResult<u16> {
         dashboard,
         stats_key,
         shared,
+        bind_addr,
     } = args;
 
-    let listener = bind_listener(remote_port, session_id, &client_id, &proxy_name, &shared).await?;
+    let listener =
+        bind_listener(&bind_addr, remote_port, session_id, &client_id, &proxy_name, &shared)
+            .await?;
     let actual_port = listener.local_addr()?.port();
 
     // 记录实际端口归属（remote_port 请求 0 时是系统分配的临时端口，同样要登记）
@@ -65,8 +69,9 @@ pub async fn setup(args: TcpProxyArgs) -> LinkerResult<u16> {
         name_for_task,
         handle,
     );
-    if old.is_some() {
+    if let Some(old) = old {
         warn!(session_id, proxy = %name_for_log, "replaced existing listener for same proxy");
+        old.abort();
     }
 
     Ok(actual_port)
@@ -74,6 +79,7 @@ pub async fn setup(args: TcpProxyArgs) -> LinkerResult<u16> {
 
 /// 绑定端口；被"同一 client_id 的旧会话"占用时接管重试，否则明确报错
 async fn bind_listener(
+    bind_addr: &str,
     port_needed: u16,
     session_id: u32,
     client_id: &str,
@@ -81,9 +87,9 @@ async fn bind_listener(
     shared: &Shared,
 ) -> LinkerResult<TcpListener> {
     if port_needed == 0 {
-        return Ok(TcpListener::bind("0.0.0.0:0").await?);
+        return Ok(TcpListener::bind((bind_addr, 0)).await?);
     }
-    match TcpListener::bind(("0.0.0.0", port_needed)).await {
+    match TcpListener::bind((bind_addr, port_needed)).await {
         Ok(l) => Ok(l),
         Err(first) => {
             let taken = shared.lock().expect("shared state poisoned").take_over_port(
@@ -103,7 +109,7 @@ async fn bind_listener(
                 "port held by stale session of same client, retrying bind"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
-            TcpListener::bind(("0.0.0.0", port_needed))
+            TcpListener::bind((bind_addr, port_needed))
                 .await
                 .map_err(|e| LinkerError::Proxy(format!("port {port_needed} bind failed: {e}")))
         }

@@ -168,7 +168,9 @@ impl ClientSession {
     }
 
     pub async fn run(&self) -> LinkerResult<()> {
-        self.start_local_listeners();
+        if !self.hooks.skip_local_listeners {
+            self.start_local_listeners();
+        }
 
         // 按 proxy 分流：每个 transport 一条独立会话（TCP 与 UDP 可并存）
         let default_mode = self.config.common.transport;
@@ -216,6 +218,7 @@ impl ClientSession {
                 events: self.hooks.events.clone(),
                 stats: self.hooks.stats.clone(),
                 cancel: self.hooks.cancel.as_ref().map(|_| group_cancel.clone()),
+                skip_local_listeners: self.hooks.skip_local_listeners,
             };
             let child = Self::with_slots(cfg, self.slots.clone(), hooks);
             tasks.push(tokio::spawn(async move {
@@ -347,7 +350,7 @@ impl ClientSession {
         let _slot_guard = self.publish_slots(&yamux, session_id, &hs.capabilities);
 
         let registry =
-            self.register_proxies(&mut control, &yamux, session_id, &hs.capabilities).await;
+            self.register_proxies(&mut control, &yamux, session_id, &hs.capabilities).await?;
 
         info!(session_id, "all proxies registered; entering main loop");
         session::run_main_loop(MainLoopArgs {
@@ -395,13 +398,15 @@ impl ClientSession {
     }
 
     /// 注册全部 proxy，返回本地 registry（供 inbound 数据流使用）
+    ///
+    /// 任何代理最终注册失败都会返回错误，由上层重连机制重建会话并重新注册全部代理。
     async fn register_proxies(
         &self,
         control: &mut linkerd_protocol::framed::FramedStream<linkerd_yamux::YamuxStream>,
         yamux: &YamuxClientConnection,
         session_id: u32,
         capabilities: &[String],
-    ) -> ProxyRegistry {
+    ) -> LinkerResult<ProxyRegistry> {
         let mut entries: HashMap<String, ProxyEntry> = HashMap::new();
 
         for proxy in &self.config.proxies {
@@ -414,7 +419,10 @@ impl ClientSession {
                     name: proxy.name.clone(),
                     error: format!("server does not support proxy type '{ptype}'"),
                 });
-                continue;
+                return Err(LinkerError::Proxy(format!(
+                    "server does not support proxy type '{ptype}' for proxy '{}'",
+                    proxy.name
+                )));
             }
 
             let mut config_map: HashMap<String, String> = HashMap::new();
@@ -462,7 +470,7 @@ impl ClientSession {
                         // 超时/流错误不致命：重试（服务端可能正在回收旧会话端口）
                         warn!(proxy = %proxy.name, attempt, error = %e, "proxy register error");
                     }
-                    None => return ProxyRegistry { entries: Arc::new(entries) },
+                    None => return Err(cancelled_error()),
                 }
                 if attempt < PROXY_REGISTER_ATTEMPTS
                     && self
@@ -470,7 +478,7 @@ impl ClientSession {
                         .await
                         .is_none()
                 {
-                    return ProxyRegistry { entries: Arc::new(entries) };
+                    return Err(cancelled_error());
                 }
             }
 
@@ -479,7 +487,10 @@ impl ClientSession {
                     name: proxy.name.clone(),
                     error: "registration timed out".into(),
                 });
-                continue;
+                return Err(LinkerError::Proxy(format!(
+                    "proxy '{}' registration timed out after {} attempts",
+                    proxy.name, PROXY_REGISTER_ATTEMPTS
+                )));
             };
 
             if !resp.success {
@@ -487,7 +498,10 @@ impl ClientSession {
                     name: proxy.name.clone(),
                     error: resp.error.clone(),
                 });
-                continue;
+                return Err(LinkerError::Proxy(format!(
+                    "proxy '{}' registration failed: {}",
+                    proxy.name, resp.error
+                )));
             }
 
             let remote_port = u16::try_from(resp.remote_port).unwrap_or(0);
@@ -514,7 +528,7 @@ impl ClientSession {
             }
         }
 
-        ProxyRegistry { entries: Arc::new(entries) }
+        Ok(ProxyRegistry { entries: Arc::new(entries) })
     }
 
     fn spawn_nat_report(&self, yamux: &YamuxClientConnection, proxy: ProxyItem, session_id: u32) {

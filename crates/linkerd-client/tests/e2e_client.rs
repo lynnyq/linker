@@ -128,7 +128,7 @@ fn tcp_proxy(name: &str, local_port: u16) -> ProxyItem {
         proxy_type: "tcp".into(),
         local_ip: "127.0.0.1".into(),
         local_port,
-        remote_port: None,
+        remote_port: Some(0),
         custom_domains: Vec::new(),
         secret_key: None,
         username: None,
@@ -190,6 +190,7 @@ async fn tcp_proxy_end_to_end() {
         events: Some(ev_tx),
         stats: Some(DashboardState::new()),
         cancel: Some(cancel.clone()),
+        skip_local_listeners: false,
     };
     let cfg = base_config(server_port, vec![tcp_proxy("ssh", backend_port)]);
     assert!(cfg.validate().is_ok(), "config should validate");
@@ -243,6 +244,7 @@ async fn socks_proxy_end_to_end() {
         events: Some(ev_tx),
         stats: Some(stats.clone()),
         cancel: Some(cancel.clone()),
+        skip_local_listeners: false,
     };
     let session = ClientSession::with_hooks(cfg, hooks);
     tokio::spawn(async move {
@@ -357,6 +359,7 @@ async fn stcp_visitor_end_to_end() {
             events: Some(owner_ev_tx),
             stats: Some(DashboardState::new()),
             cancel: Some(owner_cancel.clone()),
+            skip_local_listeners: false,
         },
     );
     tokio::spawn(async move {
@@ -381,6 +384,7 @@ async fn stcp_visitor_end_to_end() {
             events: Some(visitor_ev_tx),
             stats: Some(DashboardState::new()),
             cancel: Some(visitor_cancel.clone()),
+            skip_local_listeners: false,
         },
     );
     tokio::spawn(async move {
@@ -435,6 +439,7 @@ async fn udp_proxy_end_to_end() {
             events: Some(ev_tx),
             stats: Some(DashboardState::new()),
             cancel: Some(cancel.clone()),
+            skip_local_listeners: false,
         },
     );
     tokio::spawn(async move {
@@ -476,6 +481,7 @@ async fn http_proxy_end_to_end() {
             events: Some(ev_tx),
             stats: Some(DashboardState::new()),
             cancel: Some(cancel.clone()),
+            skip_local_listeners: false,
         },
     );
     tokio::spawn(async move {
@@ -568,6 +574,7 @@ async fn udp_proxy_and_socks_coexist_over_udp_transport() {
             events: Some(ev_tx),
             stats: Some(DashboardState::new()),
             cancel: Some(cancel.clone()),
+            skip_local_listeners: false,
         },
     );
     tokio::spawn(async move {
@@ -618,6 +625,7 @@ async fn udp_proxy_and_socks_coexist_over_udp_transport() {
             events: Some(conflict_ev_tx),
             stats: Some(DashboardState::new()),
             cancel: Some(conflict_cancel.clone()),
+            skip_local_listeners: false,
         },
     );
     tokio::spawn(async move {

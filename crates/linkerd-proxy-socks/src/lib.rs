@@ -52,6 +52,9 @@ pub fn shared_open_sender() -> SharedOpenSender {
     Arc::new(Mutex::new(None))
 }
 
+/// SOCKS 握手（协商 + 认证 + 请求解析）整体超时
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 static CONN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
@@ -173,35 +176,45 @@ async fn handle_socks_client(
     proxy_name: String,
     stats: Option<DashboardState>,
 ) -> LinkerResult<()> {
-    // ---- Phase 1: SOCKS5 认证协商 ----
-    let (need_auth, method) = match negotiate_auth(&mut client, &config).await {
-        Ok(v) => v,
+    // ---- Phase 1+2: SOCKS5 握手（协商 + 认证 + CONNECT 请求），整体超时 ----
+    enum Handshake {
+        Connect(String, u16),
+        CmdNotSupported,
+        AddrTypeNotSupported,
+        Eof,
+    }
+
+    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (need_auth, method) = negotiate_auth(&mut client, &config).await?;
+        if need_auth && method == AUTH_USER_PASS {
+            do_username_password_auth(&mut client, &config).await?;
+        }
+        match parse_connect_request(&mut client).await {
+            Ok((addr, port)) => Ok(Handshake::Connect(addr, port)),
+            Err(ParseError::CmdNotSupported) => Ok(Handshake::CmdNotSupported),
+            Err(ParseError::AddrTypeNotSupported) => Ok(Handshake::AddrTypeNotSupported),
+            Err(ParseError::Eof) => Ok(Handshake::Eof),
+            Err(ParseError::Io(e)) => Err(LinkerError::from(e)),
+        }
+    })
+    .await
+    .map_err(|_| LinkerError::Connection("SOCKS handshake timeout".into()))?;
+
+    let (target_addr, target_port) = match handshake {
+        Ok(Handshake::Connect(addr, port)) => (addr, port),
+        Ok(Handshake::CmdNotSupported) => {
+            send_reply(&mut client, REPLY_CMD_NOT_SUPPORTED).await;
+            return Ok(());
+        }
+        Ok(Handshake::AddrTypeNotSupported) => {
+            send_reply(&mut client, REPLY_ADDR_TYPE_NOT_SUPPORTED).await;
+            return Ok(());
+        }
+        Ok(Handshake::Eof) => return Ok(()),
         Err(e) => {
             send_reply(&mut client, REPLY_GENERAL_FAILURE).await;
             return Err(e);
         }
-    };
-
-    if need_auth && method == AUTH_USER_PASS {
-        if let Err(e) = do_username_password_auth(&mut client, &config).await {
-            send_reply(&mut client, REPLY_GENERAL_FAILURE).await;
-            return Err(e);
-        }
-    }
-
-    // ---- Phase 2: SOCKS5 CONNECT 请求 ----
-    let (target_addr, target_port) = match parse_connect_request(&mut client).await {
-        Ok(v) => v,
-        Err(ParseError::CmdNotSupported) => {
-            send_reply(&mut client, REPLY_CMD_NOT_SUPPORTED).await;
-            return Ok(());
-        }
-        Err(ParseError::AddrTypeNotSupported) => {
-            send_reply(&mut client, REPLY_ADDR_TYPE_NOT_SUPPORTED).await;
-            return Ok(());
-        }
-        Err(ParseError::Eof) => return Ok(()),
-        Err(ParseError::Io(e)) => return Err(e.into()),
     };
 
     info!(target = format!("{}:{}", target_addr, target_port), "SOCKS CONNECT");
@@ -704,6 +717,7 @@ async fn resolve_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn classifies_common_peer_disconnects() {
@@ -721,5 +735,29 @@ mod tests {
     fn keeps_other_errors_actionable() {
         assert!(!is_peer_disconnect(&LinkerError::Io(std::io::ErrorKind::TimedOut.into())));
         assert!(!is_peer_disconnect(&LinkerError::Yamux("connection lost".into())));
+    }
+
+    #[tokio::test]
+    async fn socks_handshake_times_out() {
+        tokio::time::pause();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opener = shared_open_sender();
+        let config = SocksConfig { bind_addr: addr.to_string(), username: None, password: None };
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_socks_client(stream, opener, config, "test".into(), None).await
+        });
+
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // 客户端连接后不发送任何数据，服务端应在 HANDSHAKE_TIMEOUT 后关闭
+
+        tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
+
+        let result = server.await.unwrap();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("timeout"));
     }
 }

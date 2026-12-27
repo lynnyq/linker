@@ -176,13 +176,38 @@ async fn handle_http_connection(
     routes: HttpRouteTableV2,
     dashboard: Option<DashboardState>,
 ) -> LinkerResult<()> {
-    // peek 读 Host header
-    let mut peek_buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(Duration::from_secs(10), ext_stream.peek(&mut peek_buf))
-        .await
-        .map_err(|_| linkerd_core::LinkerError::Connection("ingress peek timeout".into()))??;
-
-    let host = extract_host_header(&peek_buf[..n]).unwrap_or_else(|| peer.ip().to_string());
+    // 循环 peek 读 Host header，兼容请求头分片或超过 8KB 的情况
+    let mut peek_buf = vec![0u8; 32768];
+    let host = match tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = ext_stream.peek(&mut peek_buf).await?;
+            if n == 0 {
+                return Ok::<Option<String>, std::io::Error>(None);
+            }
+            if peek_buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(extract_host_header(&peek_buf[..n]));
+            }
+            if n >= peek_buf.len() {
+                // 头部超过 32KB 仍未结束，按无 Host 处理
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    {
+        Ok(Ok(Some(host))) => host,
+        Ok(Ok(None)) => peer.ip().to_string(),
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => {
+            let _ = ext_stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+    };
 
     let entry = match routes.lookup(&host).await {
         Some(e) => e,
@@ -245,4 +270,35 @@ fn extract_host_header(http_bytes: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(session_id: u32, client_id: &str, proxy_name: &str) -> RouteEntry {
+        let (open_tx, _) = mpsc::channel(1);
+        RouteEntry {
+            session_id,
+            client_id: client_id.into(),
+            proxy_name: proxy_name.into(),
+            stats_key: format!("{session_id}:{proxy_name}"),
+            open_tx,
+        }
+    }
+
+    #[tokio::test]
+    async fn http_domain_conflict_between_clients() {
+        let table = HttpRouteTableV2::new();
+        table.add("example.com", entry(1, "client-a", "web")).await.unwrap();
+        let err = table.add("example.com", entry(2, "client-b", "web")).await.unwrap_err();
+        assert!(err.contains("already registered"));
+    }
+
+    #[tokio::test]
+    async fn same_client_can_take_over_domain() {
+        let table = HttpRouteTableV2::new();
+        table.add("example.com", entry(1, "client-a", "web")).await.unwrap();
+        table.add("example.com", entry(2, "client-a", "web")).await.unwrap();
+    }
 }

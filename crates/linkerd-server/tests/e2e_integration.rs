@@ -141,7 +141,7 @@ async fn test_e2e_tcp_proxy_full_pipeline() {
         payload: Some(Payload::NewProxyReq(NewProxyRequest {
             proxy_name: proxy_name.into(),
             proxy_type: "tcp".into(),
-            config: Default::default(),
+            config: [("remote_port".to_string(), "0".to_string())].into_iter().collect(),
             request_id: 1,
         })),
     })
@@ -299,7 +299,7 @@ async fn test_e2e_tcp_proxy_over_udp_transport() {
         payload: Some(Payload::NewProxyReq(NewProxyRequest {
             proxy_name: proxy_name.into(),
             proxy_type: "tcp".into(),
-            config: Default::default(),
+            config: [("remote_port".to_string(), "0".to_string())].into_iter().collect(),
             request_id: 1,
         })),
     })

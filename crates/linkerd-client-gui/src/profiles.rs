@@ -344,7 +344,7 @@ mod tests {
     fn import_export_keeps_content() {
         let dir = scratch("import-export");
         let src = dir.join("client.toml");
-        let text = "# 注释保留\n[common]\nserver_addr = \"10.0.0.1\"\nserver_port = 7000\n\n[[proxies]]\nname = \"web\"\ntype = \"http\"\nlocal_port = 8080\ncustom_domains = [\"a.example.com\"]\n";
+        let text = "# 注释保留\n[common]\nserver_addr = \"10.0.0.1\"\nserver_port = 7000\nclient_id = \"gui-client\"\n\n[[proxies]]\nname = \"web\"\ntype = \"http\"\nlocal_port = 8080\ncustom_domains = [\"a.example.com\"]\n";
         std::fs::write(&src, text).expect("write src");
         let store = ProfileStore::new(&dir);
 

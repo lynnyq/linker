@@ -74,6 +74,8 @@ impl DashboardState {
     }
 
     /// 登记 proxy，返回统计键（后续 add_relay_bytes 用它定位）
+    ///
+    /// 同名同会话重注册时保留已有流量计数，仅更新元信息。
     pub async fn register_proxy(
         &self,
         session_id: u32,
@@ -82,6 +84,9 @@ impl DashboardState {
         port: u16,
     ) -> String {
         let key = Self::proxy_key(session_id, name);
+        let mut proxies = self.proxies.write().await;
+        let (bytes_in, bytes_out) =
+            proxies.get(&key).map(|p| (p.bytes_in, p.bytes_out)).unwrap_or((0, 0));
         let info = ProxyInfo {
             proxy_name: name.to_string(),
             proxy_type: ptype.to_string(),
@@ -91,10 +96,10 @@ impl DashboardState {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
-            bytes_in: 0,
-            bytes_out: 0,
+            bytes_in,
+            bytes_out,
         };
-        self.proxies.write().await.insert(key.clone(), info);
+        proxies.insert(key.clone(), info);
         key
     }
 

@@ -99,6 +99,10 @@ impl AsyncWrite for UdpStream {
                 if let Ok(mut slot) = self.write_wake.lock() {
                     *slot = Some(cx.waker().clone());
                 }
+                // 存 waker 期间通道可能已被排空，立即唤醒避免丢失一次唤醒
+                if tx.capacity() > 0 {
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Pending
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -465,7 +469,7 @@ impl Session {
         }
 
         // 6) 关闭流程
-        if self.peer_fin {
+        if self.peer_fin && self.deliver_pending.is_empty() {
             self.closed = true;
             return Ok(());
         }
