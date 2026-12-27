@@ -64,6 +64,19 @@ jobs:
         with:
           workspaces: "."
 
+      # tauri 打包时的包名、应用版本、latest.json 的 version 全部取自 tauri.conf.json，
+      # 不会跟随 git tag，必须在构建前把 tag 版本写进去，否则发出去的永远是旧版本号
+      - name: 同步版本号（tag → tauri.conf.json）
+        if: startsWith(github.ref_name, 'v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          sed -i.bak -E "s/^  \"version\": \"[0-9][^\"]*\"/  \"version\": \"${version}\"/" \
+            crates/linkerd-client-gui/tauri.conf.json
+          rm -f crates/linkerd-client-gui/tauri.conf.json.bak
+          grep -n '"version"' crates/linkerd-client-gui/tauri.conf.json
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

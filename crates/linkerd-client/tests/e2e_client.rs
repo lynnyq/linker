@@ -238,9 +238,10 @@ async fn socks_proxy_end_to_end() {
 
     let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel(64);
     let cancel = CancellationToken::new();
+    let stats = DashboardState::new();
     let hooks = SessionHooks {
         events: Some(ev_tx),
-        stats: Some(DashboardState::new()),
+        stats: Some(stats.clone()),
         cancel: Some(cancel.clone()),
     };
     let session = ClientSession::with_hooks(cfg, hooks);
@@ -258,6 +259,18 @@ async fn socks_proxy_end_to_end() {
         .expect("data timeout")
         .expect("data read failed");
     assert_eq!(&buf, b"SOCKS-DATA");
+
+    // SOCKS 流量必须计入 Dashboard 的分代理统计（长连接由 1s ticker 周期上报）
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let proxies = stats.snapshot_proxies().await;
+    let socks_stat =
+        proxies.iter().find(|p| p.proxy_name == "socks5").expect("socks5 应登记在 Dashboard 中");
+    assert!(
+        socks_stat.bytes_in + socks_stat.bytes_out >= 10,
+        "SOCKS 流量未统计: in={} out={}",
+        socks_stat.bytes_in,
+        socks_stat.bytes_out
+    );
 
     // UDP ASSOCIATE 必须明确返回 command not supported，不能误走 CONNECT 或 UDP proxy 数据面
     let mut associate = socks_handshake(socks_port).await;

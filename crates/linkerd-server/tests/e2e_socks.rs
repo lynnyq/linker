@@ -52,6 +52,8 @@ async fn test_e2e_socks_proxy() {
     let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server_listener.local_addr().unwrap();
     let (server_ready_tx, mut server_ready_rx) = mpsc::channel::<()>(1);
+    let dashboard = linkerd_core::DashboardState::new();
+    let server_dashboard = dashboard.clone();
     let server_handle = tokio::spawn({
         let token = token.to_string();
         async move {
@@ -60,7 +62,11 @@ async fn test_e2e_socks_proxy() {
             server_ready_tx.send(()).await.unwrap();
             let _ = linkerd_server::handle_session(
                 yamux,
-                linkerd_server::SessionOptions { token: Some(token.clone()), ..Default::default() },
+                linkerd_server::SessionOptions {
+                    token: Some(token.clone()),
+                    dashboard: Some(server_dashboard),
+                    ..Default::default()
+                },
             )
             .await;
         }
@@ -165,6 +171,20 @@ async fn test_e2e_socks_proxy() {
     assert_eq!(buf2, msg2, "SOCKS E2E round 2 FAIL!");
 
     println!("[SOCKS E2E] ✅ ✅ ALL TESTS PASSED");
+
+    // 服务端也必须把 SOCKS 流量记进 Dashboard 的分代理统计
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let proxies = dashboard.snapshot_proxies().await;
+    let stat = proxies
+        .iter()
+        .find(|p| p.proxy_name == "test-socks")
+        .expect("服务端 Dashboard 应登记 socks proxy");
+    assert!(
+        stat.bytes_in + stat.bytes_out > 0,
+        "服务端 SOCKS 流量未统计: in={} out={}",
+        stat.bytes_in,
+        stat.bytes_out
+    );
 
     drop(socks_stream);
     drop(yamux_client);

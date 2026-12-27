@@ -31,7 +31,110 @@ channel = "1.100.1"
 rustup component add rustfmt clippy
 ```
 
-### 1.2 克隆并编译
+### 1.2 安装 protoc
+
+`linkerd-protocol/build.rs` 依赖 `protoc` 把 `proto/linker.proto` 编译成 Rust 代码，**缺少 protoc 会直接编译失败**。
+推荐 **3.21+**（CI 使用 25.x）。build.rs 在找不到 protoc 时也会打印同样的安装提示。
+
+**Debian / Ubuntu**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y protobuf-compiler
+protoc --version
+```
+
+Debian 12 自带 3.21.x，Ubuntu 22.04 自带 3.12.x，都能正常编译本项目。
+
+**RedHat 系列（RHEL / CentOS / Rocky / AlmaLinux / Fedora）**
+
+```bash
+# Fedora、RHEL 9+：仓库自带版本足够
+sudo dnf install -y protobuf-compiler
+
+# RHEL 8 / CentOS 8 / Rocky 8 / AlmaLinux 8：EPEL 中仍是 protoc 3.5，太旧，
+# 用官方 release 二进制覆盖安装
+sudo dnf install -y unzip
+curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v25.3/protoc-25.3-linux-x86_64.zip
+sudo unzip -o protoc-25.3-linux-x86_64.zip -d /usr/local
+sudo chmod +x /usr/local/bin/protoc
+protoc --version
+```
+
+**macOS**
+
+```bash
+brew install protobuf
+protoc --version
+```
+
+**Windows**
+
+```powershell
+# 方式一：winget
+winget install --id Google.Protobuf -e
+
+# 方式二：Chocolatey
+choco install protoc -y
+
+# 方式三：从 GitHub Releases 下载 protoc-25.3-win64.zip，解压到如 C:\protoc，
+# 再把 C:\protoc\bin 加入 PATH（需重开终端生效）
+protoc --version
+```
+
+验证：
+
+```bash
+protoc --version        # 例如 libprotoc 25.3
+cargo build -p linkerd-protocol   # 应输出 warning: using libprotoc ...
+```
+
+> 若 `protoc` 装在了非 PATH 目录，可通过环境变量 `PROTOC=/abs/path/to/protoc` 指定（prost-build 会读取它）。
+> 升级 protoc 后如果生成代码没变化，执行 `touch proto/linker.proto && cargo build -p linkerd-protocol` 强制重跑 build.rs。
+
+### 1.3 客户端前端环境（Tauri GUI）
+
+桌面客户端 `crates/linkerd-client-gui` 用 Tauri 2，前端是 `ui/` 下的静态 `index.html` / `styles.css` / `app.js`，
+**不引入 Node.js**，所以无需安装 Node / npm / pnpm / vite，也没有前端 dev server —— tauri-cli 直接把 `ui/` 作为
+`frontendDist` 加载，Windows 上 `withGlobalTauri: true` 让前端通过 `window.__TAURI__` 调后端命令。
+
+**1) 安装 Tauri CLI**
+
+```bash
+cargo install tauri-cli --version "^2" --locked
+cargo tauri --version
+```
+
+**2) 系统依赖**
+
+| 平台 | 依赖 |
+|---|---|
+| **macOS** | `xcode-select --install`（Xcode Command Line Tools，提供 WebKit 与签名工具） |
+| **Windows** | MSVC「使用 C++ 的桌面开发」（VS Build Tools）+ WebView2 Runtime（Win10 1803+ 需手动装，Win11 自带） |
+| **Debian / Ubuntu** | `sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev patchelf` |
+| **Fedora / RHEL** | `sudo dnf install -y webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel gtk3-devel patchelf` |
+
+Ubuntu 22.04 起才有 `libwebkit2gtk-4.1`；20.04 只有 4.0，Tauri 2 无法使用。打包机还需要 `patchelf`、`file`
+（deb/rpm 打包用；rpm 由 bundler 内置实现，**不需要 `rpmbuild`**）。
+
+**3) 开发与打包**
+
+```bash
+cd crates/linkerd-client-gui
+cargo tauri dev                  # 调试运行（直接读 ui/ 静态文件，没有 dev server）
+cargo tauri build                # 出安装包（dmg / msi / nsis / deb / rpm / AppImage）
+```
+
+只验证能否编过（不打包）用普通 cargo 即可，CLI 无需安装：
+
+```bash
+cargo build -p linkerd-client-gui
+cargo clippy -p linkerd-client-gui --all-targets -- -D warnings
+```
+
+图标、自动更新签名、三平台 CI 发布等细节见 [BUILD.md §10](BUILD.md#10-tauri-桌面客户端构建)。
+
+### 1.4 克隆并编译
 
 ```bash
 git clone https://github.com/lynnyq/linker
@@ -47,7 +150,7 @@ cargo build
 cargo test
 ```
 
-### 1.3 IDE 推荐
+### 1.5 IDE 推荐
 
 | IDE | 插件 |
 |---|---|
@@ -186,11 +289,16 @@ linker/
 │   │   ├── src/main.rs
 │   │   └── src/lib.rs         # ClientSession
 │   │
+│   ├── linkerd-client-gui/    # Tauri 2 桌面客户端（前端为静态文件，无 Node）
+│   │   ├── src/               # 后端命令、会话控制、托盘
+│   │   ├── ui/                # index.html / styles.css / app.js
+│   │   └── tauri.conf.json
+│   │
 │   └── linkerd-proxy-*/       # 各种代理独立 crate
 │       └── src/lib.rs
 │
 └── proto/
-    └── linker.proto           # 消息定义源头
+    └── linker.proto           # 消息定义源头（编译需 protoc，见 §1.2）
 ```
 
 ---
@@ -467,6 +575,11 @@ fix/xxx       ← bug 修复分支
 ### Q: yamux 连接建立后卡住不动
 
 99% 是忘了在 open outbound stream 后写数据！见 [DESIGN.md §3.5](DESIGN.md#35-yamux-syn-帧挂起坑重要)。
+
+### Q: 编译报 `protoc not found`
+
+`linkerd-protocol/build.rs` 找不到 `protoc`。按 [§1.2 安装 protoc](#12-安装-protoc) 装好后 `cargo clean && cargo build`；
+若已装但不在 PATH，用 `PROTOC=/abs/path/to/protoc cargo build` 指定。
 
 ### Q: prost 生成的代码找不到
 

@@ -37,7 +37,78 @@
 ### 前置要求
 
 - Rust **1.85+**（推荐通过 [rustup](https://rustup.rs) 安装）
+- **protoc**（Protobuf 编译器）**3.21+** —— `linkerd-protocol/build.rs` 编译 `proto/linker.proto` 时依赖它，缺失会导致编译失败
 - 操作系统：Linux / macOS / Windows
+- （可选）编译桌面客户端时还需 Tauri CLI 与系统 WebView 依赖，见 [客户端前端环境](#客户端前端环境tauri-gui可选)
+
+#### 安装 protoc
+
+`linkerd-protocol` 的 `build.rs` 会调用 `protoc` 把 proto 编译成 Rust 代码，**编译前必须先装好**（推荐 3.21 及以上，CI 使用 25.x）。
+
+**Debian / Ubuntu**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y protobuf-compiler
+protoc --version        # Debian 12 → libprotoc 3.21.x；Ubuntu 22.04 → 3.12.x（均可编译）
+```
+
+**RedHat 系列（RHEL / CentOS / Rocky / AlmaLinux / Fedora）**
+
+```bash
+# Fedora、RHEL 9+ 仓库自带版本足够
+sudo dnf install -y protobuf-compiler
+
+# RHEL 8 / CentOS 8 / Rocky 8 / AlmaLinux 8：EPEL 里仍是 protoc 3.5，版本偏旧，
+# 直接用官方 release 二进制更稳妥
+sudo dnf install -y unzip
+curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v25.3/protoc-25.3-linux-x86_64.zip
+sudo unzip -o protoc-25.3-linux-x86_64.zip -d /usr/local
+sudo chmod +x /usr/local/bin/protoc
+protoc --version
+```
+
+**macOS**
+
+```bash
+brew install protobuf
+protoc --version
+```
+
+**Windows**
+
+```powershell
+# 方式一：winget
+winget install --id Google.Protobuf -e
+
+# 方式二：Chocolatey
+choco install protoc -y
+
+# 方式三：手动下载 protoc-25.3-win64.zip，解压后把 bin 目录加入 PATH
+# https://github.com/protocolbuffers/protobuf/releases
+```
+
+安装完成后 `cargo build` 时会出现 `cargo:warning=using libprotoc ...`，说明 protoc 已被正确识别。
+
+#### 客户端前端环境（Tauri GUI，可选）
+
+仅在需要编译/修改桌面客户端 `linkerd-client-gui` 时才需要。前端为 `crates/linkerd-client-gui/ui/` 下的静态 HTML/CSS/JS，**不依赖 Node.js**，无需 npm/pnpm。
+
+```bash
+# 一次性安装 Tauri CLI
+cargo install tauri-cli --version "^2" --locked
+
+# 系统依赖
+# macOS:          xcode-select --install
+# Windows:        安装 MSVC「使用 C++ 的桌面开发」+ WebView2 Runtime（Win11 自带）
+# Debian/Ubuntu:  sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev patchelf
+# Fedora/RHEL:    sudo dnf install -y webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel gtk3-devel patchelf
+
+cd crates/linkerd-client-gui
+cargo tauri dev
+```
+
+详见 [DEVELOPMENT.md §1.3](docs/DEVELOPMENT.md) 与 [BUILD.md §10](docs/BUILD.md)。
 
 ### 编译
 

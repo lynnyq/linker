@@ -34,7 +34,10 @@ pub struct Bootstrap {
 
 /// 一次拿全首屏需要的数据
 #[tauri::command]
-pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, String> {
+pub async fn get_bootstrap(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Bootstrap, String> {
     let settings = state.settings.read().await.clone();
     let status = state.status.read().await.clone();
     let profiles = state.profiles.list();
@@ -45,7 +48,8 @@ pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, Stri
         "前端已拉取首屏数据"
     );
     Ok(Bootstrap {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        // 取 tauri.conf.json 里的版本，而不是 crate 版本，保证界面显示与安装包/latest.json 一致
+        version: app.package_info().version.to_string(),
         config_dir: state.config_dir.display().to_string(),
         current_profile: settings.last_profile.clone(),
         settings,

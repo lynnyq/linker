@@ -63,6 +63,28 @@ function formatBytes(n) {
   return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+/// 取整到 1/2/2.5/5/10 的“漂亮”刻度间隔
+function niceStep(rough) {
+  if (!(rough > 0)) return 1;
+  const exp = Math.floor(Math.log10(rough));
+  const base = 10 ** exp;
+  const f = rough / base;
+  const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+  return nice * base;
+}
+
+/// 按量级选择纵轴显示单位（B/KB/MB…）与对应除数
+function pickUnit(peak) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let div = 1;
+  while (peak / div >= 1024 && idx < units.length - 1) {
+    div *= 1024;
+    idx += 1;
+  }
+  return [units[idx], div];
+}
+
 function formatTime(ms) {
   const d = new Date(ms);
   const pad = (v, w = 2) => String(v).padStart(w, "0");
@@ -280,39 +302,67 @@ function drawTrafficChart() {
     styles.getPropertyValue("--chart-out").trim() ||
     styles.getPropertyValue("--accent").trim() ||
     "#a78bfa";
-  const padY = 10;
-
-  // 网格线
-  ctx.strokeStyle = border;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let i = 0; i <= 4; i += 1) {
-    const y = padY + ((height - padY * 2) * i) / 4;
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-  }
-  ctx.stroke();
+  const muted = styles.getPropertyValue("--text-muted").trim() || "#8b96b2";
+  const labelW = 50;
+  const topPad = 18;
+  const bottomPad = 8;
+  const plotTop = topPad;
+  const plotBottom = height - bottomPad;
 
   const data = state.samples;
+  const rawPeak = data.reduce((m, s) => Math.max(m, s.inRate, s.outRate), 1024);
+  const [unit, divisor] = pickUnit(rawPeak);
+  const stepDisplay = niceStep(rawPeak / divisor / 4);
+  const niceMaxDisplay = stepDisplay * 4;
+  const niceMax = niceMaxDisplay * divisor;
+  const decimals =
+    stepDisplay >= 10 ? 0 : Number.isInteger(stepDisplay) ? 0 : 1;
+
+  // 纵轴单位
+  ctx.font = '600 10px ui-sans-serif, -apple-system, "Segoe UI", sans-serif';
+  ctx.fillStyle = muted;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(`${unit}/s`, 0, 1);
+
+  // 网格线与刻度（5 条，含单位）
+  const ticks = 4;
+  ctx.font = '10px ui-sans-serif, -apple-system, "Segoe UI", sans-serif';
+  for (let i = 0; i <= ticks; i += 1) {
+    const y = plotTop + ((plotBottom - plotTop) * i) / ticks;
+    const value = (niceMaxDisplay * (ticks - i)) / ticks;
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(labelW, y);
+    ctx.lineTo(width, y);
+    ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText(value.toFixed(decimals), labelW - 8, y);
+  }
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+
   if (data.length < 2) return;
-  const peak = Math.max(1024, ...data.map((s) => Math.max(s.inRate, s.outRate)));
-  const stepX = (width - 2) / (TRAFFIC_POINTS - 1);
+  const stepX = (width - labelW - 1) / (TRAFFIC_POINTS - 1);
   const start = TRAFFIC_POINTS - data.length;
   const points = data.map((s, i) => ({
-    x: 1 + (start + i) * stepX,
-    inY: height - padY - (s.inRate / peak) * (height - padY * 2),
-    outY: height - padY - (s.outRate / peak) * (height - padY * 2),
+    x: labelW + 1 + (start + i) * stepX,
+    inY: plotBottom - (s.inRate / niceMax) * (plotBottom - plotTop),
+    outY: plotBottom - (s.outRate / niceMax) * (plotBottom - plotTop),
   }));
 
   const series = (yKey, color) => {
     // 面积渐变
-    const grad = ctx.createLinearGradient(0, padY, 0, height - padY);
+    const grad = ctx.createLinearGradient(0, plotTop, 0, plotBottom);
     grad.addColorStop(0, color);
     grad.addColorStop(1, "transparent");
     ctx.beginPath();
-    ctx.moveTo(points[0].x, height - padY);
+    ctx.moveTo(points[0].x, plotBottom);
     points.forEach((p) => ctx.lineTo(p.x, p[yKey]));
-    ctx.lineTo(points[points.length - 1].x, height - padY);
+    ctx.lineTo(points[points.length - 1].x, plotBottom);
     ctx.closePath();
     ctx.globalAlpha = 0.2;
     ctx.fillStyle = grad;
