@@ -595,9 +595,18 @@ async fn register_exchange(
     .map_err(|_| LinkerError::Connection("proxy register timeout".into()))?
 }
 
+/// 校验服务端是否支持本次实际建链使用的传输方式。
+///
+/// 旧版服务端不广播任何 `transport:*` 能力，此时不做拦截：连接既然已经建立，
+/// 就说明该传输方式可用；只有服务端显式给出了传输能力清单时才做严格比对。
 fn check_transport_capability(capabilities: &[String], mode: TransportMode) -> LinkerResult<()> {
+    let declared: Vec<&str> =
+        capabilities.iter().map(String::as_str).filter(|c| c.starts_with("transport:")).collect();
+    if declared.is_empty() {
+        return Ok(());
+    }
     let needed = format!("transport:{}", mode.as_str());
-    if capabilities.iter().any(|c| c == &needed) {
+    if declared.contains(&needed.as_str()) {
         Ok(())
     } else {
         Err(LinkerError::Protocol(format!(
@@ -619,4 +628,27 @@ fn next_request_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0);
     CTR.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn legacy_server_without_transport_caps_is_accepted() {
+        let caps = caps(&["tcp", "udp", "http", "stcp", "xtcp"]);
+        check_transport_capability(&caps, TransportMode::Tcp).expect("legacy server should work");
+        check_transport_capability(&caps, TransportMode::Udp).expect("legacy server should work");
+    }
+
+    #[test]
+    fn declared_transport_caps_are_enforced() {
+        let caps = caps(&["tcp", "transport:tcp"]);
+        check_transport_capability(&caps, TransportMode::Tcp).expect("tcp declared");
+        assert!(check_transport_capability(&caps, TransportMode::Udp).is_err());
+    }
 }
