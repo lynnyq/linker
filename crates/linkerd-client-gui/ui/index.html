@@ -20,6 +20,7 @@
         <span class="brand-name">Linker</span>
       </div>
       <nav>
+        <span class="nav-label">工作台</span>
         <button class="nav-item active" type="button" data-page="overview">
           <svg class="nav-icon" viewBox="0 0 24 24">
             <rect x="3.5" y="3.5" width="7" height="7" rx="1.6" />
@@ -60,8 +61,11 @@
 
     <main class="main">
       <header class="topbar">
-        <select class="profile-select" id="profile-select" title="切换配置档"></select>
-        <button class="secondary small" id="edit-profile" type="button">编辑</button>
+        <div class="profile-picker">
+          <span class="profile-picker-label">配置档</span>
+          <select class="profile-select" id="profile-select" title="切换配置档"></select>
+          <button class="secondary small" id="edit-profile" type="button">编辑</button>
+        </div>
         <span class="spacer"></span>
         <span class="pill" id="state-pill">未连接</span>
         <button class="theme-toggle" id="theme-toggle" type="button" title="切换主题">☀︎</button>
@@ -71,54 +75,106 @@
       <div class="content">
         <!-- 概览 -->
         <section class="page active" id="page-overview">
-          <div class="kpis">
-            <div class="card">
-              <span class="card-label">状态</span>
-              <strong class="card-value" id="kpi-state">未连接</strong>
+          <div class="hero">
+            <div class="hero-main">
+              <span class="eyebrow">当前配置</span>
+              <h1 class="hero-title" id="hero-name">未选择配置</h1>
+              <p class="hero-sub" id="current-summary">未选择配置档</p>
+              <div class="hero-chips" id="hero-chips"></div>
             </div>
-            <div class="card">
-              <span class="card-label">代理</span>
-              <strong class="card-value" id="kpi-proxies">0 / 0</strong>
-            </div>
-            <div class="card">
-              <span class="card-label">累计入站</span>
-              <strong class="card-value" id="kpi-in">0 B</strong>
-            </div>
-            <div class="card">
-              <span class="card-label">累计出站</span>
-              <strong class="card-value" id="kpi-out">0 B</strong>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-head">
-              <h2>当前配置</h2>
-              <span class="muted tiny" id="current-summary">未选择配置档</span>
-              <div class="toolbar">
+            <div class="hero-side">
+              <div class="state-display" id="hero-state" data-stage="idle">
+                <i class="state-dot"></i>
+                <span id="hero-state-text">未连接</span>
+              </div>
+              <div class="hero-actions">
                 <button class="secondary" id="btn-test-connect" type="button">测试连接</button>
-                <button class="secondary" id="btn-edit-current" type="button">编辑</button>
+                <button class="secondary" id="btn-edit-current" type="button">编辑配置</button>
+                <button class="primary" id="hero-connect" type="button">连接</button>
               </div>
             </div>
-            <div class="banner" id="last-error" hidden></div>
-            <div class="test-result" id="test-result" hidden></div>
+          </div>
+
+          <div class="banner" id="last-error" hidden></div>
+          <div class="test-result" id="test-result" hidden></div>
+
+          <div class="kpi-grid">
+            <div class="kpi">
+              <span class="kpi-head">
+                <i class="kpi-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 3v9l6 3" /><circle cx="12" cy="12" r="9" /></svg>
+                </i>
+                连接状态
+              </span>
+              <strong class="kpi-value text" id="kpi-state">未连接</strong>
+            </div>
+            <div class="kpi">
+              <span class="kpi-head">
+                <i class="kpi-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="6.5" rx="2" /><rect x="3.5" y="13.5" width="17" height="6.5" rx="2" /></svg>
+                </i>
+                代理
+              </span>
+              <strong class="kpi-value" id="kpi-proxies">0 / 0</strong>
+            </div>
+            <div class="kpi">
+              <span class="kpi-head">
+                <i class="kpi-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 20V6M7 11l5-5 5 5" /><path d="M5 20h14" /></svg>
+                </i>
+                累计入站
+              </span>
+              <strong class="kpi-value" id="kpi-in">0 B</strong>
+            </div>
+            <div class="kpi">
+              <span class="kpi-head">
+                <i class="kpi-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 4v14M7 13l5 5 5-5" /><path d="M5 4h14" /></svg>
+                </i>
+                累计出站
+              </span>
+              <strong class="kpi-value" id="kpi-out">0 B</strong>
+            </div>
+          </div>
+
+          <div class="dash-grid">
+            <div class="panel chart-panel">
+              <div class="panel-head">
+                <h2>流量趋势</h2>
+                <div class="toolbar">
+                  <span class="legend"><i class="dot in"></i>入站</span>
+                  <span class="legend"><i class="dot out"></i>出站</span>
+                </div>
+              </div>
+              <div class="chart-wrap">
+                <canvas id="traffic-chart"></canvas>
+              </div>
+              <div class="chart-foot">
+                <span id="traffic-rates">入站 0 B/s · 出站 0 B/s</span>
+                <span>最近 2 分钟</span>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>配置详情</h2>
+                <span class="muted tiny" id="detail-badge">—</span>
+              </div>
+              <dl class="detail-list">
+                <div class="detail-row"><dt>服务器</dt><dd class="mono" id="detail-server">—</dd></div>
+                <div class="detail-row"><dt>认证</dt><dd class="mono" id="detail-auth">—</dd></div>
+                <div class="detail-row"><dt>TLS</dt><dd class="mono" id="detail-tls">—</dd></div>
+                <div class="detail-row"><dt>代理</dt><dd class="mono" id="detail-proxies">—</dd></div>
+                <div class="detail-row"><dt>UDP 端口</dt><dd class="mono" id="detail-udp">—</dd></div>
+              </dl>
+            </div>
           </div>
 
           <div class="panel">
             <div class="panel-head">
-              <h2>流量趋势</h2>
-              <span class="muted tiny" id="traffic-rates">入站 0 B/s · 出站 0 B/s</span>
-              <div class="toolbar">
-                <span class="legend"><i class="dot in"></i>入站</span>
-                <span class="legend"><i class="dot out"></i>出站</span>
-              </div>
+              <h2>代理</h2>
+              <span class="muted tiny" id="overview-count"></span>
             </div>
-            <div class="chart-wrap">
-              <canvas id="traffic-chart"></canvas>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-head"><h2>代理</h2></div>
             <table class="table">
               <thead>
                 <tr>
@@ -134,25 +190,17 @@
 
         <!-- 代理 -->
         <section class="page" id="page-proxies">
-          <div class="panel">
+          <div class="panel grow">
             <div class="panel-head">
               <h2>代理列表</h2>
-              <span class="muted tiny">点击「编辑」修改当前配置档的代理</span>
+              <span class="muted tiny">当前配置档中每个代理的运行状态</span>
               <div class="toolbar">
                 <button class="secondary" id="btn-edit-proxies" type="button">编辑代理</button>
               </div>
             </div>
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>名称</th><th>类型</th><th>承载层</th><th>本地地址</th><th>远端端口</th>
-                  <th>注册状态</th><th>速率</th><th>入站</th><th>出站</th>
-                </tr>
-              </thead>
-              <tbody id="proxies-table">
-                <tr class="empty"><td colspan="9">尚无代理</td></tr>
-              </tbody>
-            </table>
+            <div class="proxy-status-grid" id="proxies-table">
+              <div class="empty-card">尚无代理</div>
+            </div>
           </div>
         </section>
 
@@ -160,7 +208,7 @@
         <section class="page" id="page-logs">
           <div class="panel grow">
             <div class="panel-head">
-              <h2>日志</h2>
+              <h2>运行日志</h2>
               <div class="toolbar">
                 <select id="log-level">
                   <option value="all">全部级别</option>
@@ -183,7 +231,10 @@
         <!-- 设置 -->
         <section class="page" id="page-settings">
           <div class="panel">
-            <div class="panel-head"><h2>配置档</h2></div>
+            <div class="panel-head">
+              <h2>配置档</h2>
+              <span class="muted tiny">当前使用的配置会显示在左侧下拉框中</span>
+            </div>
             <table class="table">
               <thead>
                 <tr><th>名称</th><th>最近使用</th><th></th></tr>
@@ -192,66 +243,108 @@
                 <tr class="empty"><td colspan="3">还没有配置档，点击左下角「+ 新建配置」</td></tr>
               </tbody>
             </table>
-            <div class="row">
-              <button class="secondary" id="btn-import-pick" type="button">导入配置文件…</button>
-              <input id="io-path" type="text" spellcheck="false"
-                     placeholder="或直接填绝对路径，例如 /Users/me/client.toml" />
-              <button class="secondary" id="btn-import" type="button">导入此路径</button>
-              <button class="secondary" id="btn-export" type="button">导出当前配置</button>
+            <div class="io-block">
+              <span class="io-head">导入 / 导出</span>
+              <div class="io-row">
+                <button class="secondary" id="btn-import-pick" type="button">选择配置文件…</button>
+                <input id="io-path" type="text" spellcheck="false"
+                       placeholder="或直接填写绝对路径，例如 /Users/me/client.toml" />
+                <button class="secondary" id="btn-import" type="button">导入此路径</button>
+                <button class="secondary" id="btn-export" type="button">导出当前配置</button>
+              </div>
+              <span class="io-hint">导入会复制一份到本机配置目录，源文件之后可以随意移动或删除。</span>
             </div>
             <div class="banner" id="io-error" hidden></div>
           </div>
 
           <div class="panel">
             <div class="panel-head"><h2>外观</h2></div>
-            <div class="field">
-              <label for="theme-select">主题</label>
-              <select id="theme-select">
-                <option value="system">跟随系统</option>
-                <option value="dark">深色</option>
-                <option value="light">浅色</option>
-              </select>
+            <div class="settings-list">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>主题</strong>
+                  <span>选择界面配色，或跟随系统外观自动切换</span>
+                </div>
+                <select id="theme-select">
+                  <option value="system">跟随系统</option>
+                  <option value="dark">深色</option>
+                  <option value="light">浅色</option>
+                </select>
+              </div>
             </div>
           </div>
 
           <div class="panel">
             <div class="panel-head"><h2>行为</h2></div>
-            <div class="field">
-              <label for="close-to-tray">关闭窗口时收进托盘</label>
-              <input type="checkbox" id="close-to-tray" />
-            </div>
-            <div class="field">
-              <label for="notifications">连接状态通知</label>
-              <input type="checkbox" id="notifications" />
-            </div>
-            <div class="field">
-              <label for="autostart">开机自启</label>
-              <input type="checkbox" id="autostart" />
-            </div>
-            <div class="field">
-              <label>配置目录</label>
-              <button class="secondary" id="open-dir" type="button">打开配置目录…</button>
+            <div class="settings-list">
+              <label class="setting-row" for="close-to-tray">
+                <span class="setting-info">
+                  <strong>关闭窗口时收进托盘</strong>
+                  <span>关闭后继续保持连接，可从托盘重新打开</span>
+                </span>
+                <input type="checkbox" class="switch" id="close-to-tray" />
+              </label>
+              <label class="setting-row" for="notifications">
+                <span class="setting-info">
+                  <strong>连接状态通知</strong>
+                  <span>连接断开或重连成功时发送系统通知</span>
+                </span>
+                <input type="checkbox" class="switch" id="notifications" />
+              </label>
+              <label class="setting-row" for="autostart">
+                <span class="setting-info">
+                  <strong>开机自启</strong>
+                  <span>登录系统时自动启动 Linker</span>
+                </span>
+                <input type="checkbox" class="switch" id="autostart" />
+              </label>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>配置目录</strong>
+                  <span class="mono" id="settings-dir">配置文件与证书副本的存放位置</span>
+                </div>
+                <button class="secondary" id="open-dir" type="button">打开目录…</button>
+              </div>
             </div>
           </div>
 
           <div class="panel">
             <div class="panel-head"><h2>更新</h2></div>
-            <div class="field"><label>当前版本</label><span class="muted" id="update-current">—</span></div>
-            <div class="field"><label>状态</label><span class="muted" id="update-status">尚未检查</span></div>
-            <div class="field">
-              <label>操作</label>
-              <span class="row">
+            <div class="settings-list">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>当前版本</strong>
+                  <span class="mono" id="update-current">—</span>
+                </div>
                 <button class="secondary" id="update-check" type="button">检查更新</button>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>更新状态</strong>
+                  <span id="update-status">尚未检查</span>
+                </div>
                 <button class="primary" id="update-install" type="button" hidden>下载并安装</button>
-              </span>
+              </div>
             </div>
             <div class="banner" id="update-error" hidden></div>
           </div>
 
           <div class="panel">
             <div class="panel-head"><h2>关于</h2></div>
-            <div class="field"><label>版本</label><span class="muted" id="about-version">—</span></div>
-            <div class="field"><label>配置路径</label><span class="muted mono" id="about-dir">—</span></div>
+            <div class="settings-list">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>版本</strong>
+                  <span class="mono" id="about-version">—</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>配置路径</strong>
+                  <span class="mono" id="about-dir">—</span>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -264,16 +357,15 @@
       <header class="modal-head">
         <h2>新建配置</h2>
         <div class="steps" id="wizard-steps">
-          <span class="step" data-step="1">1 服务器与认证</span>
-          <span class="step" data-step="2">2 代理</span>
-          <span class="step" data-step="3">3 校验与保存</span>
+          <span class="step" data-step="1"><i>1</i>服务器与认证</span>
+          <span class="step" data-step="2"><i>2</i>代理</span>
+          <span class="step" data-step="3"><i>3</i>校验与保存</span>
         </div>
         <button class="theme-toggle" id="wizard-close" type="button" title="关闭">✕</button>
       </header>
       <div class="modal-body" id="wizard-body"></div>
       <footer class="modal-foot">
         <span class="modal-hint" id="wizard-hint"></span>
-        <span class="spacer"></span>
         <button class="secondary" id="wizard-prev" type="button">上一步</button>
         <button class="primary" id="wizard-next" type="button">下一步</button>
         <button class="primary" id="wizard-save" type="button" hidden>保存并完成</button>
@@ -301,7 +393,6 @@
       <footer class="modal-foot">
         <span class="modal-hint" id="editor-hint"></span>
         <span class="muted tiny" id="editor-sessions"></span>
-        <span class="spacer"></span>
         <button class="secondary" id="editor-validate" type="button">校验</button>
         <button class="secondary" id="editor-test" type="button">测试连接</button>
         <button class="secondary" id="editor-cancel" type="button">取消</button>

@@ -160,9 +160,21 @@ function render() {
   $("kpi-out").textContent = formatBytes(status.totalOut);
 
   const running = stage !== "idle";
+  const disabled = stage === "stopping" || (!running && !state.currentProfile);
   const btn = $("toggle-conn");
   btn.textContent = running ? "断开" : "连接";
-  btn.disabled = stage === "stopping" || (!running && !state.currentProfile);
+  btn.disabled = disabled;
+
+  const heroState = $("hero-state");
+  if (heroState) {
+    heroState.dataset.stage = stage;
+    $("hero-state-text").textContent = stageText;
+  }
+  const heroBtn = $("hero-connect");
+  if (heroBtn) {
+    heroBtn.textContent = running ? "断开连接" : "连接";
+    heroBtn.disabled = disabled;
+  }
 
   const banner = $("last-error");
   if (status.lastError && stage !== "connected") {
@@ -189,7 +201,7 @@ function renderProxies(proxies) {
 
   if (!proxies.length) {
     overview.innerHTML = `<tr class="empty"><td colspan="6">尚无代理</td></tr>`;
-    table.innerHTML = `<tr class="empty"><td colspan="9">尚无代理</td></tr>`;
+    table.innerHTML = `<div class="empty-card">尚无代理</div>`;
     return;
   }
 
@@ -208,17 +220,24 @@ function renderProxies(proxies) {
 
   table.innerHTML = proxies
     .map(
-      (p) => `<tr>
-        <td>${esc(p.name)}</td>
-        <td>${esc(p.type)}</td>
-        ${transportCell(p)}
-        <td class="mono">${esc(p.localAddr || "—")}</td>
-        <td>${p.remotePort ?? "—"}</td>
-        <td>${proxyStatusCell(p)}${p.error ? ` <span class="muted tiny">${esc(p.error)}</span>` : ""}</td>
-        <td class="mono rate-cell" data-rate="${esc(p.name)}">—</td>
-        <td>${formatBytes(p.bytesIn)}</td>
-        <td>${formatBytes(p.bytesOut)}</td>
-      </tr>`,
+      (p) => `<div class="psc">
+        <div class="psc-head">
+          <span class="psc-name">${esc(p.name)}</span>
+          <span class="psc-tags">${proxyStatusCell(p)}</span>
+        </div>
+        <div class="psc-sub">
+          <span>${esc(p.type)}</span>
+          <span class="psc-sep">·</span>
+          <span class="mono">${esc((p.transport || "—").toUpperCase())}</span>
+        </div>
+        <div class="psc-rows">
+          <div class="psc-row"><span>本地</span><span class="mono">${esc(p.localAddr || "—")}</span></div>
+          <div class="psc-row"><span>远端端口</span><span class="mono">${p.remotePort ?? "—"}</span></div>
+          <div class="psc-row"><span>速率</span><span class="mono rate-cell" data-rate="${esc(p.name)}">—</span></div>
+          <div class="psc-row"><span>累计</span><span class="mono">↓${formatBytes(p.bytesIn)} ↑${formatBytes(p.bytesOut)}</span></div>
+        </div>
+        ${p.error ? `<div class="psc-error">${esc(p.error)}</div>` : ""}
+      </div>`,
     )
     .join("");
   updateRateCells();
@@ -455,10 +474,10 @@ function renderProfiles() {
           }</td>
           <td class="muted">${formatDate(p.lastUsed)}</td>
           <td class="actions">
-            <button class="secondary" data-act="use" data-id="${esc(p.id)}" type="button">切换</button>
-            <button class="secondary" data-act="edit" data-id="${esc(p.id)}" type="button">编辑</button>
-            <button class="secondary" data-act="export" data-id="${esc(p.id)}" type="button">导出</button>
-            <button class="secondary danger" data-act="delete" data-id="${esc(p.id)}" type="button">删除</button>
+            <button class="secondary small" data-act="use" data-id="${esc(p.id)}" type="button">切换</button>
+            <button class="secondary small" data-act="edit" data-id="${esc(p.id)}" type="button">编辑</button>
+            <button class="secondary small" data-act="export" data-id="${esc(p.id)}" type="button">导出</button>
+            <button class="secondary small danger" data-act="delete" data-id="${esc(p.id)}" type="button">删除</button>
           </td>
         </tr>`,
       )
@@ -466,9 +485,38 @@ function renderProfiles() {
   }
 
   const cfg = state.currentConfig;
+  const meta = currentMeta();
+  $("hero-name").textContent = meta ? profileLabel(meta) : "未选择配置";
   $("current-summary").textContent = cfg
-    ? `${cfg.common.server_addr}:${cfg.common.server_port} · ${cfg.proxies.length} 个代理 · ${configBadge(cfg)}`
+    ? `${cfg.common.server_addr}:${cfg.common.server_port}`
     : "未选择配置档";
+  const chip = (text, accent) =>
+    `<span class="chip${accent ? " accent" : ""}">${esc(text)}</span>`;
+  $("hero-chips").innerHTML = cfg
+    ? [
+        chip(`${cfg.proxies.length} 个代理`),
+        chip(configBadge(cfg), true),
+        chip(cfg.common.token ? "Token 鉴权" : "不鉴权"),
+      ].join("")
+    : "";
+  $("detail-badge").textContent = cfg ? configBadge(cfg) : "—";
+  $("detail-server").textContent = cfg
+    ? `${cfg.common.server_addr}:${cfg.common.server_port}`
+    : "—";
+  $("detail-auth").textContent = cfg ? (cfg.common.token ? "Token 鉴权" : "不鉴权") : "—";
+  $("detail-tls").textContent = cfg
+    ? cfg.common.tls_enable
+      ? cfg.common.insecure
+        ? "开启 · 跳过校验"
+        : "开启"
+      : "关闭"
+    : "—";
+  $("detail-proxies").textContent = cfg ? `${cfg.proxies.length} 个` : "—";
+  $("detail-udp").textContent = cfg
+    ? cfg.common.udp_port
+      ? String(cfg.common.udp_port)
+      : "自动发现"
+    : "—";
   render();
 }
 
@@ -627,44 +675,85 @@ function withDefaults(raw) {
 
 function serverFormHtml() {
   const c = editor.cfg.common;
-  return `<div class="form-grid">
-    <div class="field wide"><label>配置名称</label>
-      <input type="text" id="f-name" value="${esc(editor.name)}" placeholder="例如：家里 NAS" /></div>
-    <div class="field wide"><label>服务器地址</label>
-      <input type="text" id="f-server-addr" value="${esc(c.server_addr)}" placeholder="linker.example.com" /></div>
-    <div class="field"><label>服务器端口</label>
-      <input type="number" id="f-server-port" min="1" max="65535" value="${c.server_port || ""}" /></div>
-    <div class="field"><label>Token</label>
-      <input type="text" id="f-token" value="${esc(c.token || "")}" placeholder="留空表示不鉴权" /></div>
-    <div class="field"><label>启用 TLS</label>
-      <input type="checkbox" id="f-tls" ${c.tls_enable ? "checked" : ""} /></div>
-    <div class="field"><label>跳过证书校验</label>
-      <input type="checkbox" id="f-insecure" ${c.insecure ? "checked" : ""} /></div>
-  </div>
-  <details class="advanced">
-    <summary>高级（client_id / 证书 / UDP 端口）</summary>
+  return `<section class="form-section">
+    <div class="section-head"><h3>连接信息</h3><span>配置档名称与远端服务器地址</span></div>
     <div class="form-grid">
-      <div class="field"><label>client_id</label>
-        <input type="text" id="f-client-id" value="${esc(c.client_id || "")}" /></div>
-      <div class="field"><label>CA 文件</label>
+      <div class="field wide">
+        <label for="f-name">配置名称</label>
+        <input type="text" id="f-name" value="${esc(editor.name)}" placeholder="例如：家里 NAS" />
+        <span class="hint">仅在本机展示，便于区分多台服务器</span>
+      </div>
+      <div class="field wide">
+        <label for="f-server-addr">服务器地址</label>
+        <input type="text" id="f-server-addr" value="${esc(c.server_addr)}" placeholder="linker.example.com" />
+      </div>
+      <div class="field">
+        <label for="f-server-port">服务器端口</label>
+        <input type="number" id="f-server-port" min="1" max="65535" value="${c.server_port || ""}" />
+      </div>
+      <div class="field">
+        <label for="f-token">Token</label>
+        <input type="text" id="f-token" value="${esc(c.token || "")}" placeholder="留空表示不鉴权" />
+        <span class="hint">需要与服务端 token 一致</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="form-section">
+    <div class="section-head"><h3>安全</h3><span>链路加密与证书校验</span></div>
+    <div class="switch-list">
+      <label class="switch-row" for="f-tls">
+        <span class="switch-text">
+          <strong>启用 TLS</strong>
+          <span>加密客户端与服务器之间的通信</span>
+        </span>
+        <input type="checkbox" class="switch" id="f-tls" ${c.tls_enable ? "checked" : ""} />
+      </label>
+      <label class="switch-row" for="f-insecure">
+        <span class="switch-text">
+          <strong>跳过证书校验</strong>
+          <span>仅用于自签名证书调试，存在中间人风险</span>
+        </span>
+        <input type="checkbox" class="switch" id="f-insecure" ${c.insecure ? "checked" : ""} />
+      </label>
+    </div>
+  </section>
+
+  <details class="advanced">
+    <summary>高级选项（client_id / 证书 / UDP 端口）</summary>
+    <div class="form-grid">
+      <div class="field wide">
+        <label for="f-client-id">client_id</label>
+        <input type="text" id="f-client-id" value="${esc(c.client_id || "")}" placeholder="可选" />
+        <span class="hint">用于在服务端固定识别本客户端，留空则由服务端生成</span>
+      </div>
+      <div class="field">
+        <label for="f-ca-file">CA 文件</label>
         <div class="path-row">
-          <input type="text" id="f-ca-file" value="${esc(c.ca_file || "")}" />
+          <input type="text" id="f-ca-file" value="${esc(c.ca_file || "")}" placeholder="可选" />
           <button class="secondary" type="button" data-pick="ca">选择…</button>
-        </div></div>
-      <div class="field"><label>客户端证书</label>
+        </div>
+      </div>
+      <div class="field">
+        <label for="f-cert-file">客户端证书</label>
         <div class="path-row">
-          <input type="text" id="f-cert-file" value="${esc(c.cert_file || "")}" />
+          <input type="text" id="f-cert-file" value="${esc(c.cert_file || "")}" placeholder="可选" />
           <button class="secondary" type="button" data-pick="cert">选择…</button>
-        </div></div>
-      <div class="field"><label>客户端私钥</label>
+        </div>
+      </div>
+      <div class="field">
+        <label for="f-key-file">客户端私钥</label>
         <div class="path-row">
-          <input type="text" id="f-key-file" value="${esc(c.key_file || "")}" />
+          <input type="text" id="f-key-file" value="${esc(c.key_file || "")}" placeholder="可选" />
           <button class="secondary" type="button" data-pick="key">选择…</button>
-        </div></div>
-      <div class="field"><label>UDP 端口</label>
+        </div>
+      </div>
+      <div class="field">
+        <label for="f-udp-port">UDP 端口</label>
         <input type="number" id="f-udp-port" min="1" max="65535" value="${c.udp_port ?? ""}"
-               placeholder="留空=自动发现（通常 7001）" />
-        <span class="muted tiny">留空即由服务端握手能力自动下发；仅在服务端未广播时才手填</span></div>
+               placeholder="留空 = 自动发现" />
+        <span class="hint">通常留空：客户端会在握手时自动获取服务端 UDP 端口</span>
+      </div>
     </div>
   </details>`;
 }
@@ -692,11 +781,12 @@ function proxyCardHtml(p, index) {
   const secretLabel = SECRET_TYPES.includes(p.type)
     ? "secret_key（必填）"
     : p.type === "socks"
-      ? "secret_key（可选，作为 SOCKS 密码；留空即免认证）"
+      ? "secret_key（可选，作为 SOCKS 密码）"
       : null;
   const secretField = secretLabel
     ? `<div class="field wide"><label>${secretLabel}</label>
-        <input type="text" data-field="secret_key" value="${esc(p.secret_key || "")}" /></div>`
+        <input type="text" data-field="secret_key" value="${esc(p.secret_key || "")}"
+               placeholder="${p.type === "socks" ? "留空即免认证" : ""}" /></div>`
     : "";
   // STCP / XTCP 需要区分 owner(server) 与 visitor
   const roleField = SECRET_TYPES.includes(p.type)
@@ -714,12 +804,16 @@ function proxyCardHtml(p, index) {
 
   return `<div class="proxy-card" data-index="${index}">
     <div class="proxy-head">
-      <span class="mono">#${index + 1} ${esc(p.name || "新代理")} · ${esc(p.type)}</span>
-      <button class="secondary danger" data-remove="${index}" type="button">删除</button>
+      <span class="proxy-index">${index + 1}</span>
+      <div class="proxy-title">
+        <strong>${esc(p.name || "未命名代理")}</strong>
+        <span>${esc(p.type)}${p.transport ? ` · ${esc(p.transport)}` : ""}</span>
+      </div>
+      <button class="secondary danger small" data-remove="${index}" type="button">删除</button>
     </div>
     <div class="form-grid">
       <div class="field"><label>名称</label>
-        <input type="text" data-field="name" value="${esc(p.name)}" /></div>
+        <input type="text" data-field="name" value="${esc(p.name)}" placeholder="例如：ssh" /></div>
       <div class="field"><label>类型</label>
         <select data-field="type">${typeOptions}</select></div>
       <div class="field"><label>本地 IP</label>
@@ -733,11 +827,11 @@ function proxyCardHtml(p, index) {
       ${roleField}
       <div class="field"><label>隧道传输</label>
         <select data-field="transport">${transportOptions}</select>
-        <span class="muted tiny">同 transport 的代理共用一条会话；严格性作用于整组</span></div>
+        <span class="hint">同 transport 的代理共用一条会话，严格性作用于整组</span></div>
     </div>
     ${
       p.type === "socks"
-        ? `<p class="muted tiny">SOCKS5 仅支持 CONNECT（TCP），本项只影响 client ↔ server 隧道承载</p>`
+        ? `<p class="form-note">SOCKS5 仅支持 CONNECT（TCP），本项只影响 client ↔ server 隧道承载。</p>`
         : ""
     }
   </div>`;
@@ -746,50 +840,101 @@ function proxyCardHtml(p, index) {
 function proxiesFormHtml() {
   const list = editor.cfg.proxies;
   return `<div class="proxy-list" id="proxy-list">${
-    list.length ? list.map(proxyCardHtml).join("") : `<p class="muted tiny">还没有代理，点下方按钮添加。</p>`
+    list.length
+      ? list.map(proxyCardHtml).join("")
+      : `<p class="empty-card">还没有代理，点下方按钮添加第一条转发规则</p>`
   }</div>
-  <button class="secondary" id="proxy-add" type="button">+ 添加代理</button>`;
+  <button class="secondary" id="proxy-add" type="button">＋ 添加代理</button>`;
 }
 
 function transportFormHtml() {
   const c = editor.cfg.common;
   const u = editor.cfg.transport.udp;
   const anyUdp = (editor.cfg.proxies || []).some((p) => p.transport === "udp");
-  return `<div class="form-grid">
-    <div class="field"><label>全局传输</label>
-      <select id="f-transport">
-        <option value="tcp" ${c.transport === "tcp" ? "selected" : ""}>tcp</option>
-        <option value="udp" ${c.transport === "udp" ? "selected" : ""}>udp（优先，失败自动回退 TCP）</option>
-      </select></div>
-  </div>
-  <p class="muted tiny">选择 udp 时读取下方参数；单个代理可在「代理」页覆盖。任一同 transport 代理显式选择 udp 时，该组整体不回退 TCP。</p>
+  return `<section class="form-section">
+    <div class="section-head"><h3>全局承载层</h3><span>代理未单独指定时使用</span></div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="f-transport">全局传输</label>
+        <select id="f-transport">
+          <option value="tcp" ${c.transport === "tcp" ? "selected" : ""}>tcp（默认）</option>
+          <option value="udp" ${c.transport === "udp" ? "selected" : ""}>udp（优先，失败回退 TCP）</option>
+        </select>
+        <span class="hint">选择 udp 时读取下方参数；单个代理可以在「代理」页覆盖</span>
+      </div>
+    </div>
+    <p class="form-note">任一同 transport 的代理显式选择 udp 时，该组整体不回退 TCP，握手失败会直接报错。</p>
+  </section>
+
   <details class="advanced" ${c.transport === "udp" || anyUdp ? "open" : ""}>
     <summary>UDP 传输参数</summary>
-    <div class="form-grid">
-      <div class="field"><label>MTU</label>
-        <input type="number" id="f-udp-mtu" min="576" max="1500" value="${u.mtu}" /></div>
-      <div class="field"><label>窗口（字节）</label>
-        <input type="number" id="f-udp-window" value="${u.window}" /></div>
-      <div class="field"><label>keepalive (ms)</label>
-        <input type="number" id="f-udp-keepalive" value="${u.keepalive_ms}" /></div>
-      <div class="field"><label>握手超时 (ms)</label>
-        <input type="number" id="f-udp-handshake" value="${u.handshake_timeout_ms}" /></div>
-      <div class="field"><label>握手失败回退 TCP（严格组自动关闭）</label>
-        <input type="checkbox" id="f-udp-fallback" ${u.fallback_to_tcp ? "checked" : ""} /></div>
-      <div class="field"><label>FEC 开启</label>
-        <input type="checkbox" id="f-fec-enabled" ${u.fec.enabled ? "checked" : ""} /></div>
-      <div class="field"><label>data_shards</label>
-        <input type="number" id="f-fec-data" value="${u.fec.data_shards}" /></div>
-      <div class="field"><label>parity_shards</label>
-        <input type="number" id="f-fec-parity" value="${u.fec.parity_shards}" /></div>
-      <div class="field"><label>自适应冗余</label>
-        <input type="checkbox" id="f-fec-adaptive" ${u.fec.adaptive ? "checked" : ""} /></div>
-      <div class="field"><label>pacing 开启</label>
-        <input type="checkbox" id="f-pacing-enabled" ${u.pacing.enabled ? "checked" : ""} /></div>
-      <div class="field"><label>限速 (Mbps)</label>
-        <input type="number" id="f-pacing-rate" value="${u.pacing.max_rate_mbps}" /></div>
-      <div class="field"><label>pacing gain</label>
-        <input type="number" id="f-pacing-gain" step="0.05" value="${u.pacing.gain}" /></div>
+
+    <div class="form-section">
+      <div class="section-head"><h3>链路</h3><span>MTU、窗口与保活</span></div>
+      <div class="form-grid dense">
+        <div class="field"><label for="f-udp-mtu">MTU</label>
+          <input type="number" id="f-udp-mtu" min="576" max="1500" value="${u.mtu}" /></div>
+        <div class="field"><label for="f-udp-window">窗口（字节）</label>
+          <input type="number" id="f-udp-window" value="${u.window}" /></div>
+        <div class="field"><label for="f-udp-keepalive">keepalive (ms)</label>
+          <input type="number" id="f-udp-keepalive" value="${u.keepalive_ms}" /></div>
+        <div class="field"><label for="f-udp-handshake">握手超时 (ms)</label>
+          <input type="number" id="f-udp-handshake" value="${u.handshake_timeout_ms}" /></div>
+      </div>
+      <div class="switch-list">
+        <label class="switch-row" for="f-udp-fallback">
+          <span class="switch-text">
+            <strong>握手失败回退 TCP</strong>
+            <span>严格 UDP 分组会自动忽略此项</span>
+          </span>
+          <input type="checkbox" class="switch" id="f-udp-fallback" ${u.fallback_to_tcp ? "checked" : ""} />
+        </label>
+      </div>
+    </div>
+
+    <div class="form-section">
+      <div class="section-head"><h3>FEC 前向纠错</h3><span>用冗余包抵抗丢包</span></div>
+      <div class="switch-list">
+        <label class="switch-row" for="f-fec-enabled">
+          <span class="switch-text">
+            <strong>开启 FEC</strong>
+            <span>按数据/冗余分片比例生成校验包</span>
+          </span>
+          <input type="checkbox" class="switch" id="f-fec-enabled" ${u.fec.enabled ? "checked" : ""} />
+        </label>
+        <label class="switch-row" for="f-fec-adaptive">
+          <span class="switch-text">
+            <strong>自适应冗余</strong>
+            <span>根据实时丢包率动态调整冗余比例</span>
+          </span>
+          <input type="checkbox" class="switch" id="f-fec-adaptive" ${u.fec.adaptive ? "checked" : ""} />
+        </label>
+      </div>
+      <div class="form-grid dense">
+        <div class="field"><label for="f-fec-data">data_shards</label>
+          <input type="number" id="f-fec-data" value="${u.fec.data_shards}" /></div>
+        <div class="field"><label for="f-fec-parity">parity_shards</label>
+          <input type="number" id="f-fec-parity" value="${u.fec.parity_shards}" /></div>
+      </div>
+    </div>
+
+    <div class="form-section">
+      <div class="section-head"><h3>Pacing 限速</h3><span>平滑发送速率，避免突发排队</span></div>
+      <div class="switch-list">
+        <label class="switch-row" for="f-pacing-enabled">
+          <span class="switch-text">
+            <strong>开启 pacing</strong>
+            <span>按目标速率均匀发送数据包</span>
+          </span>
+          <input type="checkbox" class="switch" id="f-pacing-enabled" ${u.pacing.enabled ? "checked" : ""} />
+        </label>
+      </div>
+      <div class="form-grid dense">
+        <div class="field"><label for="f-pacing-rate">限速 (Mbps)</label>
+          <input type="number" id="f-pacing-rate" value="${u.pacing.max_rate_mbps}" /></div>
+        <div class="field"><label for="f-pacing-gain">pacing gain</label>
+          <input type="number" id="f-pacing-gain" step="0.05" value="${u.pacing.gain}" /></div>
+      </div>
     </div>
   </details>`;
 }
@@ -1252,6 +1397,11 @@ async function disconnect() {
   }
 }
 
+function toggleConnection() {
+  if ((state.status.stage || "idle") === "idle") connect();
+  else disconnect();
+}
+
 async function refreshStatus() {
   try {
     state.status = await invoke("get_status");
@@ -1276,6 +1426,7 @@ async function bootstrap() {
   $("about-version").textContent = data.version;
   $("update-current").textContent = `v${data.version}`;
   $("about-dir").textContent = state.configDir;
+  $("settings-dir").textContent = state.configDir || "配置文件与证书副本的存放位置";
   $("close-to-tray").checked = !!data.settings.closeToTray;
   $("notifications").checked = !!data.settings.notifications;
   $("autostart").checked = !!data.settings.autostart;
@@ -1305,10 +1456,8 @@ function bindEvents() {
   });
   $("theme-select").addEventListener("change", (e) => setTheme(e.target.value));
 
-  $("toggle-conn").addEventListener("click", () => {
-    if ((state.status.stage || "idle") === "idle") connect();
-    else disconnect();
-  });
+  $("toggle-conn").addEventListener("click", toggleConnection);
+  $("hero-connect").addEventListener("click", toggleConnection);
 
   $("profile-select").addEventListener("change", (e) => selectProfile(e.target.value));
   $("new-profile").addEventListener("click", openWizard);
