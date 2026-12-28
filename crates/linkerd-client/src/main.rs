@@ -46,9 +46,9 @@ tls_enable = false
 # insecure = false             # 仅开发：true 跳过全部证书校验并忽略 ca_file
 # cert_file = "client.pem"     # mTLS 客户端证书，需与 key_file 成对
 # key_file = "client.key"
-# 隧道传输方式：tcp（默认）/ udp；server 必须同时启用 UDP transport
+# 隧道传输方式：tcp（默认）/ udp；server 默认同时监听 TCP 与 UDP
 # transport = "udp"
-# server 的 bind_udp_port 与 bind_port 不同号时，这里必须填相同端口
+# UDP 端口：留空即从服务端握手能力自动发现（通常 7001），仅在服务端未广播时手填
 # udp_port = 7001
 
 # ---- 代理列表 ----

@@ -37,7 +37,7 @@
 ### 1. 控制面：建链 → 注册 → 保活 → 重连
 
 默认所有代理共用**一条长连接**：client 主动连 server，在这条连接上完成握手与代理注册，之后靠心跳维持。
-（若某个代理单独指定了 `transport`，client 会为该代理额外建立一条会话，各自独立握手与心跳。）
+（若某些代理单独指定了不同的 `transport`，client 会按 transport 各建一条会话，各自独立握手与心跳。）
 
 ```
  client                                                    server
@@ -78,19 +78,25 @@
         （唯一方向相反的代理：client 主动开流，server 作为出口）
 ```
 
-### 3. 承载层：同一套代理跑在 TCP 或 UDP 上
+### 3. 承载层：服务端双监听，客户端逐代理选择
+
+服务端默认同时监听 **7000/tcp** 与 **7001/udp**，两者互不影响（`bind_udp_port = 0` 可彻底关闭 UDP）：
 
 ```
  代理层   tcp / udp / http / stcp / xtcp / socks
              │  全部复用同一条隧道，按流多路复用
  隧道层   yamux（每条逻辑连接 = 一条 stream，并发上限 4096）
              │
- 承载层   transport = "tcp"                transport = "udp"
-          TCP（可选 TLS / mTLS）            可靠 UDP（选择性重传 + FEC + pacing）
-                                           握手失败 → 自动回退 TCP
+ 承载层   TCP（可选 TLS / mTLS）            可靠 UDP（选择性重传 + FEC + pacing）
+         服务端 :7000/tcp                    服务端 :7001/udp（端口由握手能力自动下发）
+         未显式声明 / 显式 tcp                显式 udp（严格，不回退）
 ```
 
-> 代理类型、TLS、yamux 行为都与承载层无关；切换 `transport` 只改变 client ↔ server 之间的链路。
+- 在 `[[proxies]]` 里写 `transport = "udp"`，该代理单独走一条 UDP 会话；ssh 之类仍可走 TCP，两条会话互不干扰。
+- 显式写 `transport = "udp"` 是**严格模式**：同 transport 的整组失败即报错，不会静默改走 TCP。
+- 未显式声明时跟随 `[common] transport`；允许回退时 UDP 握手失败会按 `fallback_to_tcp` 改走 TCP。
+- 客户端 `udp_port` 留空即自动发现，无需与服务端 `bind_udp_port` 手工对齐。
+- 代理类型、TLS、yamux 行为都与承载层无关；切换 `transport` 只改变 client ↔ server 之间的链路。
 
 ---
 

@@ -242,6 +242,8 @@ pub async fn probe_local_backends(config: ClientConfig) -> Result<Vec<ProbeResul
 pub struct TestProxyResult {
     pub name: String,
     pub remote_port: Option<u16>,
+    /// 承载层（tcp / udp）
+    pub transport: String,
     pub ok: bool,
     pub error: Option<String>,
 }
@@ -287,6 +289,7 @@ pub async fn test_connect(
                 name: p.name,
                 ok: p.error.is_none(),
                 remote_port: p.remote_port,
+                transport: p.transport.as_str().to_string(),
                 error: p.error,
             })
             .collect(),
@@ -409,8 +412,13 @@ pub async fn do_disconnect(state: &AppState) -> Result<GuiStatus, String> {
     state.controller.stop().await;
     {
         let mut status = state.status.write().await;
+        for session in &mut status.sessions {
+            session.stage = Stage::Idle;
+            session.session_id = None;
+            session.connected_at_ms = None;
+            session.udp_port = None;
+        }
         status.stage = Stage::Idle;
-        status.session_id = None;
         status.attempt = None;
         status.retry_in_ms = None;
     }

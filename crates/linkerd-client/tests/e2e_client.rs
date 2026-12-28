@@ -65,7 +65,7 @@ async fn spawn_udp_transport_server() -> (u16, u16) {
             bind_port: tcp_port,
             bind_udp_port: Some(udp_port),
             token: Some(TOKEN.into()),
-            transport: TransportMode::Udp,
+            transport: None,
             http_ingress_port: None,
             socks_deny_private: false,
             ..Default::default()
@@ -647,4 +647,291 @@ async fn udp_proxy_and_socks_coexist_over_udp_transport() {
     assert_eq!(&buf[..n], b"still-alive");
 
     cancel.cancel();
+}
+
+// ============================================================================
+// 双传输：UDP 端口自动发现 / 严格模式
+// ============================================================================
+
+fn socks_proxy(name: &str, local_port: u16, transport: Option<TransportMode>) -> ProxyItem {
+    ProxyItem {
+        name: name.into(),
+        proxy_type: "socks".into(),
+        local_ip: "127.0.0.1".into(),
+        local_port,
+        remote_port: None,
+        custom_domains: Vec::new(),
+        secret_key: None,
+        username: None,
+        transport,
+        role: ProxyRole::Server,
+    }
+}
+
+/// 起真实 `Server`（默认双监听），返回 (tcp 端口, udp 端口, DashboardState)
+async fn spawn_dual_server() -> (u16, u16, DashboardState) {
+    let tcp_port = free_port().await;
+    let udp_port = free_udp_port().await;
+    let config = ServerConfig {
+        common: ServerCommon {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: tcp_port,
+            bind_udp_port: Some(udp_port),
+            token: Some(TOKEN.into()),
+            socks_deny_private: false,
+            ..Default::default()
+        },
+        transport: TransportSection::default(),
+        dashboard: DashboardConfig { enabled: false, ..Default::default() },
+        metrics: MetricsConfig { enabled: false, addr: "127.0.0.1".into(), port: tcp_port },
+    };
+    let server = linkerd_server::Server::new(config);
+    let dashboard = server.dashboard_state();
+    tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    wait_tcp_ready(tcp_port).await;
+    // UDP 监听在 TCP 之后绑定
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (tcp_port, udp_port, dashboard)
+}
+
+/// 起仅 TCP 的真实 `Server`（`bind_udp_port = 0`）
+async fn spawn_tcp_only_server() -> (u16, DashboardState) {
+    let tcp_port = free_port().await;
+    let config = ServerConfig {
+        common: ServerCommon {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: tcp_port,
+            bind_udp_port: Some(0),
+            token: Some(TOKEN.into()),
+            socks_deny_private: false,
+            ..Default::default()
+        },
+        transport: TransportSection::default(),
+        dashboard: DashboardConfig { enabled: false, ..Default::default() },
+        metrics: MetricsConfig { enabled: false, addr: "127.0.0.1".into(), port: tcp_port },
+    };
+    let server = linkerd_server::Server::new(config);
+    let dashboard = server.dashboard_state();
+    tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    wait_tcp_ready(tcp_port).await;
+    (tcp_port, dashboard)
+}
+
+async fn wait_tcp_ready(port: u16) {
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("server 未在预期时间内监听 {port}");
+}
+
+/// 仅 socks（显式 udp、不填 udp_port）：自动发现服务端 UDP 端口并打通 SOCKS CONNECT
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socks_over_udp_auto_discovers_server_port() {
+    let (server_port, udp_port, dashboard) = spawn_dual_server().await;
+    let backend_port = spawn_echo_backend().await;
+    let socks_port = free_port().await;
+
+    let mut cfg = base_config(
+        server_port,
+        vec![socks_proxy("socks-auto", socks_port, Some(TransportMode::Udp))],
+    );
+    cfg.common.client_id = Some("socks-auto-client".into());
+    cfg.common.udp_port = None; // 留空 → 自动发现
+    assert!(cfg.validate().is_ok(), "config should validate");
+
+    let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel(64);
+    let cancel = CancellationToken::new();
+    let session = ClientSession::with_hooks(
+        cfg,
+        SessionHooks {
+            events: Some(ev_tx),
+            stats: Some(DashboardState::new()),
+            cancel: Some(cancel.clone()),
+            skip_local_listeners: false,
+        },
+    );
+    tokio::spawn(async move {
+        let _ = session.run().await;
+    });
+
+    // 收齐 Connected（带自动发现的 UDP 端口）与注册成功
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut connected_udp = None;
+    let mut registered = false;
+    while !registered {
+        let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+            .await
+            .expect("等待事件超时")
+            .expect("事件通道关闭");
+        match ev {
+            SessionEvent::Connected { transport, udp_port: seen, .. } => {
+                assert_eq!(transport, TransportMode::Udp, "仅 udp 分组应走 udp 会话");
+                connected_udp = seen;
+            }
+            SessionEvent::ProxyRegistered { name, .. } if name == "socks-auto" => {
+                registered = true;
+            }
+            SessionEvent::ProxyFailed { name, error } => {
+                panic!("proxy '{name}' 注册失败: {error}")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(connected_udp, Some(udp_port), "Connected 必须携带自动发现的 UDP 端口");
+
+    // 经 SOCKS5 CONNECT 打通后端
+    let mut socks = socks_connect(socks_port, backend_port).await;
+    socks.write_all(b"SOCKS-AUTO-UDP").await.unwrap();
+    socks.flush().await.unwrap();
+    let mut reply = [0u8; 14];
+    tokio::time::timeout(Duration::from_secs(10), socks.read_exact(&mut reply))
+        .await
+        .expect("SOCKS over auto-discovered udp timeout")
+        .unwrap();
+    assert_eq!(&reply, b"SOCKS-AUTO-UDP");
+
+    // 探测会话必须立即回收：服务端只剩真实会话这一条
+    let mut settled = false;
+    for _ in 0..50 {
+        if dashboard.snapshot_clients().await.len() == 1 {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        settled,
+        "探测会话未被立即回收，服务端在线会话={:?}",
+        dashboard.snapshot_clients().await
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(dashboard.snapshot_clients().await.len(), 1, "不应残留 0 代理探测会话");
+
+    cancel.cancel();
+}
+
+/// 严格 UDP + 服务端无 UDP：首轮即失败，不回退 TCP，也不留下 TCP 会话
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_udp_fails_fast_without_tcp_session() {
+    let (server_port, dashboard) = spawn_tcp_only_server().await;
+    let socks_port = free_port().await;
+
+    let mut cfg = base_config(
+        server_port,
+        vec![socks_proxy("socks-strict", socks_port, Some(TransportMode::Udp))],
+    );
+    cfg.common.client_id = Some("socks-strict-client".into());
+    cfg.common.udp_port = None;
+    assert!(cfg.validate().is_ok(), "config should validate");
+
+    let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel(64);
+    let cancel = CancellationToken::new();
+    let session = ClientSession::with_hooks(
+        cfg,
+        SessionHooks {
+            events: Some(ev_tx),
+            stats: Some(DashboardState::new()),
+            cancel: Some(cancel.clone()),
+            skip_local_listeners: false,
+        },
+    );
+    let started = std::time::Instant::now();
+    let run = tokio::spawn(async move { session.run().await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut failure: Option<String> = None;
+    let mut disconnected: Option<String> = None;
+    while disconnected.is_none() {
+        let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+            .await
+            .expect("等待严格 UDP 失败事件超时")
+            .expect("事件通道关闭");
+        match ev {
+            SessionEvent::ProxyFailed { name, error } if name == "socks-strict" => {
+                failure = Some(error);
+            }
+            SessionEvent::Disconnected { transport, reason, retry_in_ms: None } => {
+                assert_eq!(transport, TransportMode::Udp, "严格 UDP 失败应归因到 udp 会话");
+                disconnected = Some(reason);
+            }
+            SessionEvent::Reconnecting { .. } => {
+                panic!("严格 UDP 失败不应进入重连空转");
+            }
+            _ => {}
+        }
+    }
+    let failure = failure.expect("严格 UDP 组必须逐个代理报失败");
+    assert!(failure.to_lowercase().contains("udp"), "失败原因应包含 udp: {failure}");
+    let reason = disconnected.unwrap();
+    assert!(reason.to_lowercase().contains("udp"), "断开原因应包含 udp: {reason}");
+    assert!(started.elapsed() < Duration::from_secs(5), "严格 UDP 应首轮失败");
+
+    // run() 结束，且只留下探测会话的历史痕迹（最终归零）
+    let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+    let mut empty = false;
+    for _ in 0..50 {
+        if dashboard.snapshot_clients().await.is_empty() {
+            empty = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(empty, "严格 UDP 失败后不应残留 TCP 会话: {:?}", dashboard.snapshot_clients().await);
+
+    cancel.cancel();
+}
+
+/// 「测试连接」：严格 UDP 不可用时应首轮返回 UDP 原因，不耗满超时
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_connection_reports_strict_udp_failure_quickly() {
+    let (server_port, _dashboard) = spawn_tcp_only_server().await;
+    let socks_port = free_port().await;
+
+    let mut cfg = base_config(
+        server_port,
+        vec![socks_proxy("socks-probe", socks_port, Some(TransportMode::Udp))],
+    );
+    cfg.common.udp_port = None;
+
+    let report = linkerd_client::test_connection(cfg, Duration::from_secs(10)).await;
+    assert!(!report.ok(), "严格 UDP 不可用时应报告失败");
+    let error = report.error.unwrap_or_default();
+    assert!(error.to_lowercase().contains("udp"), "报告应给出 UDP 原因: {error}");
+    assert!(report.elapsed_ms < 5000, "严格 UDP 应首轮失败，实际耗时 {}ms", report.elapsed_ms);
+    let probe =
+        report.proxies.iter().find(|p| p.name == "socks-probe").expect("应有 socks-probe 结果");
+    assert_eq!(probe.transport, TransportMode::Udp, "报告应标注承载层");
+    assert!(probe.error.is_some());
+}
+
+/// 显式配置 udp_port + 服务端关闭 UDP：严格组仍应首轮失败，而不是等 UDP 握手超时
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_udp_with_explicit_port_fails_fast_when_server_has_no_udp() {
+    let (server_port, _dashboard) = spawn_tcp_only_server().await;
+    let socks_port = free_port().await;
+
+    let mut cfg = base_config(
+        server_port,
+        vec![socks_proxy("socks-explicit", socks_port, Some(TransportMode::Udp))],
+    );
+    cfg.common.client_id = Some("socks-explicit-client".into());
+    cfg.common.udp_port = Some(free_udp_port().await);
+
+    let started = std::time::Instant::now();
+    let report = linkerd_client::test_connection(cfg, Duration::from_secs(10)).await;
+    assert!(!report.ok(), "服务端关闭 UDP 时严格组应失败");
+    let error = report.error.unwrap_or_default();
+    assert!(error.to_lowercase().contains("udp"), "报告应给出 UDP 原因: {error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "显式端口也应能识别服务端未开启 UDP，实际耗时 {:?}",
+        started.elapsed()
+    );
 }

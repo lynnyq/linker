@@ -13,10 +13,10 @@ server_port = 7000
 # client_id 用于 Dashboard 识别；使用 HTTP 代理时必须配置，防止域名被其他客户端劫持
 client_id = "my-machine-01"
 
-# 隧道传输方式（默认 tcp；必须与 server 一致才能走 UDP）
-# 可选值 tcp | udp；udp 握手失败会自动回退 TCP
+# 隧道传输方式（默认 tcp；server 默认同时监听 7000/tcp 与 7001/udp）
+# 可选值 tcp | udp；udp 握手失败会自动回退 TCP（显式给代理写 transport = "udp" 时该组不回退）
 # transport = "udp"
-# UDP 端口（默认等于 server_port；server 的 bind_udp_port 不同号时必须填一致）
+# UDP 端口：留空即自动发现（服务端握手时下发，通常 7001）；仅在服务端未广播时手填
 # udp_port = 7001
 
 # TCP 代理 - 将内网 SSH 暴露到公网
@@ -85,13 +85,13 @@ local_port = 1080             # SOCKS5 标准端口
 # local_ip = "0.0.0.0"
 # secret_key = "your-socks-password"
 
-# ---- UDP 传输层参数（transport = "udp" 时才读取）----
+# ---- UDP 传输层参数（走 UDP 承载时读取）----
 # [transport.udp]
 # mtu = 1200
 # window = 4194304
 # keepalive_ms = 15000
 # handshake_timeout_ms = 5000
-# fallback_to_tcp = true     # UDP 握手失败自动退回 TCP
+# fallback_to_tcp = true     # UDP 握手失败自动退回 TCP（严格组会被强制关闭）
 #
 # [transport.udp.fec]
 # enabled = true
@@ -105,6 +105,7 @@ local_port = 1080             # SOCKS5 标准端口
 # gain = 1.25
 
 # 只想让个别代理走 UDP 时（无需改 [common] transport）
+# 注意：写 transport = "udp" 即严格模式，该组失败不会静默回退 TCP
 # [[proxies]]
 # name = "rdp"
 # type = "tcp"

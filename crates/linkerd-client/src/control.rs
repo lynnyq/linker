@@ -25,15 +25,30 @@ pub enum SessionEvent {
     /// 开始建链（含重连后的每一次尝试）
     Connecting { transport: TransportMode },
     /// 握手完成，进入主循环
-    Connected { session_id: u32, transport: TransportMode, connected_at_ms: u64 },
+    Connected {
+        session_id: u32,
+        /// 本次实际使用的承载层（回退后为 `tcp`）
+        transport: TransportMode,
+        /// 该组配置期望的承载层；与 `transport` 不同说明发生过回退
+        requested_transport: TransportMode,
+        connected_at_ms: u64,
+        /// 本会话实际连接的 UDP 端口（TCP 会话为 None）
+        udp_port: Option<u16>,
+    },
     /// 单个代理注册成功
-    ProxyRegistered { name: String, proxy_type: String, remote_port: u16 },
+    ProxyRegistered {
+        name: String,
+        proxy_type: String,
+        remote_port: u16,
+        /// 该代理实际使用的承载层
+        transport: TransportMode,
+    },
     /// 单个代理注册最终失败
     ProxyFailed { name: String, error: String },
     /// 会话断开；`retry_in_ms` 为 None 表示不再重试（如鉴权失败）
-    Disconnected { reason: String, retry_in_ms: Option<u64> },
+    Disconnected { transport: TransportMode, reason: String, retry_in_ms: Option<u64> },
     /// 正在退避重连
-    Reconnecting { attempt: u32, delay_ms: u64 },
+    Reconnecting { transport: TransportMode, attempt: u32, delay_ms: u64 },
     /// 会话已停止（用户主动停止或鉴权失败后收尾）
     Stopped,
 }
@@ -185,6 +200,8 @@ pub struct ProxyProbe {
     pub name: String,
     /// 注册成功时服务端分配的远端端口
     pub remote_port: Option<u16>,
+    /// 该代理实际使用的承载层
+    pub transport: TransportMode,
     pub error: Option<String>,
 }
 
@@ -195,6 +212,8 @@ pub struct ProbeReport {
     pub proxies: Vec<ProxyProbe>,
     /// 整体失败原因（鉴权失败、超时等）
     pub error: Option<String>,
+    /// UDP 会话实际使用的端口（自动发现或显式配置）
+    pub udp_port: Option<u16>,
     pub elapsed_ms: u64,
 }
 
@@ -210,6 +229,20 @@ impl ProbeReport {
 pub async fn test_connection(config: ClientConfig, timeout: Duration) -> ProbeReport {
     let started = std::time::Instant::now();
     let expected = config.proxies.len();
+    // proxy → 承载层映射（ProxyFailed 事件不带 transport，报告需要标注）
+    let proxy_modes: std::collections::HashMap<String, TransportMode> = config
+        .proxies
+        .iter()
+        .map(|p| (p.name.clone(), p.transport.unwrap_or(config.common.transport)))
+        .collect();
+    // 组内任一代理显式声明 udp → 该 udp 组严格，首轮连接失败即可定论，不必等重试耗尽超时
+    let strict_udp = config.proxies.iter().any(|p| p.transport == Some(TransportMode::Udp));
+    let udp_names: Vec<String> = proxy_modes
+        .iter()
+        .filter(|(_, mode)| **mode == TransportMode::Udp)
+        .map(|(name, _)| name.clone())
+        .collect();
+
     let controller = SessionController::new();
     let mut rx = controller.subscribe();
 
@@ -225,16 +258,20 @@ pub async fn test_connection(config: ClientConfig, timeout: Duration) -> ProbeRe
     let finished = tokio::time::timeout(timeout, async {
         loop {
             match rx.recv().await {
-                Ok(SessionEvent::Connected { session_id, .. }) => {
+                Ok(SessionEvent::Connected { session_id, udp_port, .. }) => {
                     report.session_id = Some(session_id);
+                    if udp_port.is_some() {
+                        report.udp_port = udp_port;
+                    }
                     if expected == 0 {
                         return;
                     }
                 }
-                Ok(SessionEvent::ProxyRegistered { name, remote_port, .. }) => {
+                Ok(SessionEvent::ProxyRegistered { name, remote_port, transport, .. }) => {
                     report.proxies.push(ProxyProbe {
                         name,
                         remote_port: Some(remote_port),
+                        transport,
                         error: None,
                     });
                     if report.proxies.len() >= expected {
@@ -242,15 +279,40 @@ pub async fn test_connection(config: ClientConfig, timeout: Duration) -> ProbeRe
                     }
                 }
                 Ok(SessionEvent::ProxyFailed { name, error }) => {
-                    report.proxies.push(ProxyProbe { name, remote_port: None, error: Some(error) });
+                    let transport = proxy_modes.get(&name).copied().unwrap_or(TransportMode::Tcp);
+                    report.proxies.push(ProxyProbe {
+                        name,
+                        remote_port: None,
+                        transport,
+                        error: Some(error),
+                    });
                     if report.proxies.len() >= expected {
                         return;
                     }
                 }
-                // retry_in_ms=None 表示不再重试（鉴权失败），立刻收尾
-                Ok(SessionEvent::Disconnected { reason, retry_in_ms: None }) => {
+                // retry_in_ms=None 表示不再重试（鉴权失败 / 严格 UDP 不可用），立刻收尾
+                Ok(SessionEvent::Disconnected { reason, retry_in_ms: None, .. }) => {
                     report.error = Some(reason);
                     return;
+                }
+                // 严格 UDP 组的首轮连接级失败：直接给出 UDP 原因，不耗满超时
+                Ok(SessionEvent::Disconnected { transport, reason, retry_in_ms: Some(_) }) => {
+                    if strict_udp && transport == TransportMode::Udp {
+                        for name in &udp_names {
+                            if !report.proxies.iter().any(|p| &p.name == name) {
+                                report.proxies.push(ProxyProbe {
+                                    name: name.clone(),
+                                    remote_port: None,
+                                    transport: TransportMode::Udp,
+                                    error: Some(format!("UDP 不可用：{reason}")),
+                                });
+                            }
+                        }
+                        report.error.get_or_insert_with(|| format!("UDP 不可用：{reason}"));
+                        if report.proxies.len() >= expected {
+                            return;
+                        }
+                    }
                 }
                 Ok(SessionEvent::Stopped) => {
                     if report.error.is_none() && report.proxies.len() < expected {

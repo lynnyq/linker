@@ -117,7 +117,8 @@ cargo build --release
 
 一句话：**控制面常驻一条连接，数据面按连接临时开流**。六种代理的差别只在"谁来发起数据流、流两端的 a 和 b 是什么"，详见各协议章节的数据流向图。
 
-> 例外：若某个代理单独指定 `transport = "udp"`（双会话），client 会额外建一条会话，两条会话各自有独立控制面与心跳。
+> 例外：代理可以逐条指定 `transport`，client 会为**每种 transport 各建一条会话**（tcp 组 + udp 组），
+> 两条会话各自有独立控制面与心跳；同一组内共用一条会话，详见第 12 章。
 
 ### 三步跑通
 
@@ -174,10 +175,11 @@ remote_port = 6022
 bind_addr = "0.0.0.0"
 # 控制端口 — client 连这个端口建立 yamux 会话
 bind_port = 7000
-# UDP 专用端口（可选；transport = "udp" 时默认复用 bind_port 的 UDP 端口）
+# UDP 隧道端口：不写默认 7001（服务端默认同时监听 7000/tcp 与 7001/udp）
+# 写 0 = 关闭 UDP，只保留 TCP
+# XTCP 打洞不使用该端口
 # bind_udp_port = 7001
-# 隧道传输方式: "tcp"（默认，行为与旧版本一致）| "udp"（高丢包链路）
-# 选 "udp" 后 TCP 端口仍然监听，作为 client 的回退通道
+# 已弃用：历史单值开关，现在请用 bind_udp_port 表达是否监听 UDP
 # transport = "udp"
 # 鉴权 token — 所有 client 必须提供相同 token
 token = "your-secret-token"
@@ -242,8 +244,8 @@ port = 7003
 |---|---|---|---|
 | `bind_addr` | string | `"0.0.0.0"` | 主端口监听地址 |
 | `bind_port` | u16 | `7000` | yamux 控制端口 |
-| `bind_udp_port` | u16 | 无 | **隧道** UDP 入口（仅 `transport = "udp"` 时使用；不填则复用 `bind_port`）。XTCP 的 P2P 打洞不使用该端口 |
-| `transport` | string | `"tcp"` | 隧道传输方式：`"tcp"` / `"udp"`，详见第 12 章 |
+| `bind_udp_port` | u16 | `7001` | **隧道** UDP 入口：不写默认 7001，写 `0` 关闭 UDP（只监听 TCP）。XTCP 的 P2P 打洞不使用该端口 |
+| `transport` | string | 无 | **已弃用**：历史单值开关。请改用 `bind_udp_port`（`0` 关闭 UDP），详见第 12 章 |
 | `token` | string | 无 | 鉴权 token，留空则不校验（启动时会告警） |
 | `tls_only` | bool | `false` | 为 true 时拒绝普通 TCP 连接 |
 | `cert_file` | string | 无 | TLS/mTLS 必须提供（与 `key_file` 成对） |
@@ -280,7 +282,7 @@ port = 7003
 | 服务 | 默认端口 | 协议 | 说明 |
 |---|---|---|---|
 | 主端口 | 7000 | TCP | client 建 yamux 会话 |
-| 主端口（UDP 传输） | 7000 | UDP | `transport = "udp"` 时同端口号走 UDP，可用 `bind_udp_port` 另指 |
+| UDP 隧道端口 | 7001 | UDP | 默认与 TCP 同时监听；`bind_udp_port = 0` 可关闭，写其它端口号即改端口 |
 | HTTP Ingress | 8080 | TCP | HTTP 代理共享入口（可用 `http_ingress_port` 修改） |
 | Dashboard | 7002 | HTTP | `/` 首页、`/api/*` 接口 |
 | Metrics | 7003 | HTTP | `/metrics` Prometheus 格式 |
@@ -299,17 +301,18 @@ sudo iptables -A INPUT -p tcp --dport 7000 -j ACCEPT
 sudo iptables -A INPUT -p tcp --dport 8080 -j ACCEPT
 ```
 
-用了 `transport = "udp"` 时，主端口的 **UDP** 也要放行（TCP 保留，作为回退通道）：
+服务端默认同时监听 **7001/udp**，要让 UDP 承载生效还需要放行它（不放行时客户端会回退 TCP 或按严格模式报错）：
 
 ```bash
 # ufw
-sudo ufw allow 7000/udp
+sudo ufw allow 7001/udp
 
 # iptables
-sudo iptables -A INPUT -p udp --dport 7000 -j ACCEPT
+sudo iptables -A INPUT -p udp --dport 7001 -j ACCEPT
 
-# 云厂商（阿里云/腾讯云/AWS）：安全组里同时加 TCP:7000 和 UDP:7000 入站规则
+# 云厂商（阿里云/腾讯云/AWS）：安全组里同时加 TCP:7000 和 UDP:7001 入站规则
 # 注意：部分云厂商默认对 UDP 限速或直接丢大流量，需单独确认
+# 不需要 UDP 时把 bind_udp_port 设为 0，服务端就只监听 TCP
 ```
 
 ---
@@ -336,10 +339,10 @@ client_id = "my-macbook"         # 用于 Dashboard 识别；HTTP 代理必须�
 # cert_file = "client.pem"        # mTLS 时需要，与第 11 章产物同名
 # key_file  = "client.key"
 
-# 隧道传输方式：默认 "tcp"；必须与 server 的 transport 一致才会走 UDP
-# 握手失败时按 fallback_to_tcp 自动退回 TCP（见第 12 章）
+# 隧道传输方式：默认 "tcp"；服务端默认同时监听 TCP 与 UDP
+# 握手失败时按 fallback_to_tcp 自动退回 TCP（显式给代理写 transport = "udp" 时该组不回退）
 # transport = "udp"
-# UDP 端口：默认等于 server_port；server 配了 bind_udp_port 不同号时必须对齐
+# UDP 端口：留空即自动发现（服务端握手时下发，通常 7001）；仅在服务端未广播时手填
 # udp_port = 7001
 
 # ---- 代理列表 ----
@@ -397,8 +400,8 @@ secret_key = "camera-secret-key"
 | `insecure` | bool | `false` | 跳过证书验证（仅开发） |
 | `cert_file` | string | 无 | mTLS 客户端证书 |
 | `key_file` | string | 无 | mTLS 客户端私钥 |
-| `transport` | string | `"tcp"` | 隧道传输方式 `"tcp"` / `"udp"`，需与 server 一致 |
-| `udp_port` | u16 | 同 `server_port` | UDP 传输时连服务端的 UDP 端口；server 配了 `bind_udp_port` 且与主端口不同号时必须填一致 |
+| `transport` | string | `"tcp"` | 全局默认承载层 `"tcp"` / `"udp"`；代理可用 `transport` 覆盖 |
+| `udp_port` | u16 | 自动发现 | 留空即从服务端握手能力自动发现（通常 7001），仅在服务端未广播时手填 |
 
 ### ProxyItem 通用字段
 
@@ -1331,9 +1334,10 @@ chown -R linkerd:linkerd /etc/linkerd/
 
 ## 12. 隧道传输方式：TCP / UDP
 
-client ↔ server 这一段隧道支持两种底层传输，**默认仍是 TCP，行为与旧版本完全一致**。
+client ↔ server 这一段隧道支持两种底层传输：**服务端默认同时监听 7000/tcp 与 7001/udp**，
+客户端逐代理选择走哪扇门；旧的"二选一"配置（`transport = "udp"`）仍然兼容。
 当链路存在稳定丢包（例如跨境 12% 随机丢包）时，TCP 会被 cwnd/RTO 压到 0.5 Mbps 级别，
-此时可以切换到 UDP 传输层（自带选择性重传 / FEC / pacing）。
+此时可以让部分代理走 UDP 传输层（自带选择性重传 / FEC / pacing），其余代理继续走 TCP。
 
 > 代理类型（tcp / udp / http / stcp / xtcp / socks）与 TLS、yamux 全部不变，
 > 切换只影响 client↔server 之间的承载方式。
@@ -1345,29 +1349,35 @@ client ↔ server 这一段隧道支持两种底层传输，**默认仍是 TCP�
               │
  隧道层    yamux 多路复用（控制流 + 按需数据流，并发上限 4096）
               │
- 承载层    transport = "tcp"                  transport = "udp"
-           TCP（可选 TLS / mTLS）             可靠 UDP（重传 / FEC / pacing）
-                                              握手失败 → 自动回退 TCP
+ 承载层    TCP（可选 TLS / mTLS）          可靠 UDP（重传 / FEC / pacing）
+         服务端 :7000/tcp                  服务端 :7001/udp（端口由握手能力自动下发）
+         未显式声明 / 显式 tcp               显式 udp（严格，不回退）
 ```
+
+- 同一 transport 的代理共用一条会话；不同 transport 各建一条会话，互不干扰。
+- 显式写 `transport = "udp"` 是**严格模式**：只要组内任一代理显式声明，该组失败即报错，
+  不会静默改走 TCP（避免"以为在跑 UDP，其实跑在 TCP 上"）。
+- 未显式声明时跟随 `[common] transport`，UDP 握手失败可按 `fallback_to_tcp` 回退 TCP。
+- `udp_port` 留空时客户端先做一次 TCP 探测，从服务端能力清单自动发现 UDP 端口（通常 7001）；
+  显式配置优先，与服务端广播不一致时日志里会有 `配置的 udp_port 与服务端广播的 UDP 端口不一致`。
 
 ### 何时该用 UDP
 
 | 链路特征 | 建议 |
 |---|---|
 | 无丢包 / 丢包 < 1%（同机房、专线） | 保持 `tcp`（默认） |
-| 稳定随机丢包 5%~20%，带宽充足 | `udp`（可选开 FEC / pacing） |
-| UDP 被运营商或防火墙阻断 | 保持 `tcp`；开了 `udp` 也会自动回退 |
+| 稳定随机丢包 5%~20%，带宽充足 | 该代理写 `transport = "udp"`（可选开 FEC / pacing） |
+| UDP 被运营商或防火墙阻断 | 保持 `tcp`；或把服务端 `bind_udp_port = 0` 彻底关闭 UDP |
 
 ### 配置示例
 
-server.toml：
+server.toml（默认即双监听，无需写 `transport`）：
 
 ```toml
 [common]
 bind_addr = "0.0.0.0"
-bind_port = 7000
-token = "your-token"
-transport = "udp"          # 选 udp 时 TCP 端口仍会监听（作为 client 回退通道）
+bind_port = 7000           # TCP 控制端口
+# bind_udp_port = 7001     # UDP 隧道端口；不写默认 7001，0 = 关闭 UDP
 
 [transport.udp]
 mtu = 1200                 # 单包 MTU，默认 1200（规避 PPPoE/VPN 的 PMTU 黑洞）
@@ -1387,36 +1397,51 @@ max_rate_mbps = 100
 gain = 1.25
 ```
 
-client.toml：
+client.toml（socks 走 UDP、ssh 走 TCP，端口自动发现）：
 
 ```toml
 [common]
 server_addr = "1.2.3.4"
 server_port = 7000
 token = "your-token"
-transport = "udp"
+# transport = "tcp"        # 全局默认承载层
+# udp_port = 7001          # 留空即自动发现
+
+[[proxies]]
+name = "office-socks"
+type = "socks"
+local_ip = "127.0.0.1"
+local_port = 1080
+transport = "udp"          # 该组单独一条 UDP 会话，严格模式
+
+[[proxies]]
+name = "ssh"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 22
+remote_port = 6022
 
 [transport.udp]
-fallback_to_tcp = true      # UDP 握手失败自动回退 TCP（默认 true）
-
-[transport.udp.fec]
-enabled = true
+fallback_to_tcp = true      # 非严格组失败才回退；严格组会被强制关闭
 ```
 
 UDP 握手与回退流程（client 视角）：
 
 ```
-启动 / 重连（transport = "udp"）
+启动 / 重连（该组 transport = "udp"）
         │
         ▼
-向 udp_port（默认 = server_port）发可靠 UDP 握手
+udp_port：显式配置 > 握手能力自动发现 > server_port
+        │
+        ▼
+向该端口发可靠 UDP 握手
         │
    ┌────┴──────────────────────────────┐
  成功                                  失败 / 5000ms 超时 / 被阻断
    │                                   │
    ▼                                   ▼
-yamux 跑在可靠 UDP 上               fallback_to_tcp = true → 改连 TCP :server_port
-（日志 using udp transport）         （行为与默认完全一致）
+yamux 跑在可靠 UDP 上               严格组（代理显式写 udp）→ 直接报错，不回退
+（日志 using udp transport）        非严格组且 fallback_to_tcp → 改连 TCP :server_port
    │                                   │
    ▼                                   ▼
 数据面：控制流 + 各代理数据流         日志出现 udp transport failed, falling back to tcp
@@ -1425,19 +1450,19 @@ yamux 跑在可靠 UDP 上               fallback_to_tcp = true → 改连 TCP :
 
 ### 切换步骤
 
-1. **server 端**：`server.toml` 里 `[common] transport = "udp"` → 重启 server
-2. **放行 UDP**：云安全组 + 本机防火墙都要开 `7000/udp`（TCP 7000 保留，别删）
-3. **client 端**：`client.toml` 里 `[common] transport = "udp"` → 重启 client
-4. **端口对号**：server 若写了 `bind_udp_port`（例如 7001），client 必须配 `udp_port = 7001`；
-   不填 `udp_port` 时 client 默认连 `server_port`，两端不同号会一直 `udp handshake timeout`
+1. **server 端**：确认 `bind_udp_port` 不是 `0`（不写即默认 7001）→ 重启 server，
+   启动日志应同时出现 `tcp listening on …:7000` 与 `udp transport listening on …:7001`
+2. **放行 UDP**：云安全组 + 本机防火墙都要开 `7001/udp`（TCP 7000 保留，别删）
+3. **client 端**：给需要的代理写 `transport = "udp"`（或改 `[common] transport = "udp"` 作为全局默认）
+4. **端口**：`udp_port` 留空即可（自动发现）；只有服务端未广播能力时才手填
 5. **确认生效**：`curl -s http://<server>:7003/metrics | grep transport_udp`，
    看到 `linkerd_transport_udp_sessions_total{role="server"}` 增加、收发字节持续增长即说明隧道走了 UDP
 6. **确认没回退**：client 日志应出现 `using udp transport`，且不应出现
    `udp transport failed, falling back to tcp`
 
-> 只改一端不会生效：client 发 UDP、server 只监听 TCP 时会超时后回退，表现为"改完没变化"。
-> 排查端口是否真通，最简单的是看 client 启动日志里的 `connecting via udp`，
-> 确认目标端口与服务端 `ss -ulnp | grep linkerd` 的输出一致。
+> 严格 UDP 代理不会回退：服务端关掉 UDP 时它们会直接失败并给出 UDP 相关原因，
+> 排查端口是否真通，看 client 启动日志里的 `connecting via udp`，
+> 以及服务端 `ss -ulnp | grep 7001` 的输出。
 > `linkerd_transport_fallback_total` 是 client 进程内埋点；当前 client 不启动 Prometheus exporter，不能从 server 的 `:7003/metrics` 抓取。
 
 ### 字段说明（`[transport.udp]`）
@@ -1458,13 +1483,14 @@ yamux 跑在可靠 UDP 上               fallback_to_tcp = true → 改连 TCP :
 
 启动时校验失败会直接报错，`linkerd-server --dry-run -c server.toml` / `linkerd-client --dry-run -c client.toml` 可提前验证配置。
 
-### 单个 proxy 单独走 UDP（双会话）
+### 逐代理选择承载层（双会话 / 严格模式）
 
-client 可以同时保持 TCP 与 UDP 两条会话，按 proxy 分流：
+client 可以同时保持 TCP 与 UDP 两条（或更多）会话，按 proxy 的 `transport` 分流：
 
 ```toml
 [common]
-transport = "tcp"          # 默认通道
+transport = "tcp"          # 默认通道（未声明 transport 的代理跟随它）
+# udp_port = 7001         # 留空即自动发现
 
 [[proxies]]
 name = "rdp"
@@ -1472,8 +1498,30 @@ type = "tcp"
 local_ip = "127.0.0.1"
 local_port = 3389
 remote_port = 13389
-transport = "udp"          # 该代理单独走 UDP 会话
+transport = "udp"          # 严格：该代理走 UDP 会话，失败不回退 TCP
+
+[[proxies]]
+name = "ssh"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = 22
+remote_port = 6022         # 未声明 → 跟随全局（TCP）
 ```
+
+分组与严格性语义：
+
+| 情况 | 会话数 | 是否严格 |
+|---|---|---|
+| 所有代理都不写 `transport` | 1 条（全局 transport） | 否，可按 `fallback_to_tcp` 回退 |
+| 全局 `udp` + 某代理显式 `udp` | 1 条 udp | 是（组内任一显式即整组严格） |
+| 全局 `tcp` + 某代理显式 `udp` | 2 条（tcp + udp） | udp 组严格，tcp 组不严格 |
+
+- 严格组会强制把 `fallback_to_tcp` 视为 false；失败时 client 直接报错，
+  GUI 的代理行会标红并给出含 `udp` 的原因，CLI 日志会打印同样的原因。
+- 服务端关闭 UDP（`bind_udp_port = 0`）时，严格 UDP 组在首次建链前就能判定失败，不会耗满重连次数，
+  也不会留下一条偷偷跑在 TCP 上的会话。
+- 代理类型 `socks` 仅支持 SOCKS5 `CONNECT`（TCP）；`transport = "udp"` 只改变隧道承载，不代表支持 UDP ASSOCIATE。
+- XTCP 的 P2P 打洞使用自己的临时 UDP 端口，与本节的 `bind_udp_port` / `udp_port` 无关。
 
 ### 观测指标
 

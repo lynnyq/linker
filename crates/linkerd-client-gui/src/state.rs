@@ -45,17 +45,43 @@ pub struct ProxyStatus {
     pub remote_port: Option<u16>,
     pub stage: ProxyStage,
     pub error: Option<String>,
+    /// 该代理实际使用的承载层（来自 `proxy.transport ?? common.transport` 的快照）
+    pub transport: Option<String>,
     pub bytes_in: u64,
     pub bytes_out: u64,
+}
+
+/// 单条 transport 会话的运行时状态（键 = transport）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStatus {
+    pub transport: String,
+    pub session_id: Option<u32>,
+    pub stage: Stage,
+    pub connected_at_ms: Option<u64>,
+    /// 该会话实际使用的 UDP 端口（TCP 会话为 None）
+    pub udp_port: Option<u16>,
+}
+
+impl SessionStatus {
+    fn new(transport: &str, stage: Stage) -> Self {
+        SessionStatus {
+            transport: transport.to_string(),
+            session_id: None,
+            stage,
+            connected_at_ms: None,
+            udp_port: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuiStatus {
+    /// 会话阶段聚合值（派生：任一会话 Reconnecting > Connecting > Connected > Idle）
     pub stage: Stage,
-    pub session_id: Option<u32>,
-    pub transport: Option<String>,
-    pub connected_at_ms: Option<u64>,
+    /// 每种 transport 一条会话
+    pub sessions: Vec<SessionStatus>,
     pub attempt: Option<u32>,
     pub retry_in_ms: Option<u64>,
     pub last_error: Option<String>,
@@ -68,9 +94,7 @@ impl Default for GuiStatus {
     fn default() -> Self {
         GuiStatus {
             stage: Stage::Idle,
-            session_id: None,
-            transport: None,
-            connected_at_ms: None,
+            sessions: Vec::new(),
             attempt: None,
             retry_in_ms: None,
             last_error: None,
@@ -81,28 +105,77 @@ impl Default for GuiStatus {
     }
 }
 
+/// 阶段严重度：数值越大越"差"，聚合时取最大值
+fn stage_rank(stage: Stage) -> u8 {
+    match stage {
+        Stage::Idle | Stage::Stopping => 0,
+        Stage::Connected => 1,
+        Stage::Connecting => 2,
+        Stage::Reconnecting => 3,
+    }
+}
+
 impl GuiStatus {
-    /// 连接开始时按配置播种代理列表，后续注册结果由事件覆盖
+    /// 连接开始时按配置播种会话与代理列表，后续注册结果由事件覆盖
     pub fn from_config(cfg: &ClientConfig) -> Self {
-        GuiStatus {
-            stage: Stage::Connecting,
-            transport: Some(cfg.common.transport.as_str().to_string()),
-            last_error: None,
-            proxies: cfg
-                .proxies
-                .iter()
-                .map(|p| ProxyStatus {
+        let mut sessions: Vec<SessionStatus> = Vec::new();
+        let proxies = cfg
+            .proxies
+            .iter()
+            .map(|p| {
+                let mode = p.transport.unwrap_or(cfg.common.transport);
+                if !sessions.iter().any(|s| s.transport == mode.as_str()) {
+                    sessions.push(SessionStatus::new(mode.as_str(), Stage::Connecting));
+                }
+                ProxyStatus {
                     name: p.name.clone(),
                     proxy_type: p.proxy_type.clone(),
                     local_addr: format!("{}:{}", p.local_ip, p.local_port),
                     remote_port: p.remote_port,
                     stage: ProxyStage::Registering,
                     error: None,
+                    transport: Some(mode.as_str().to_string()),
                     bytes_in: 0,
                     bytes_out: 0,
-                })
-                .collect(),
+                }
+            })
+            .collect();
+        GuiStatus {
+            stage: Stage::Connecting,
+            sessions,
+            last_error: None,
+            proxies,
             ..GuiStatus::default()
+        }
+    }
+
+    /// 按 transport upsert 会话（不存在则插入 Idle 条目）
+    pub fn session_mut(&mut self, transport: &str) -> &mut SessionStatus {
+        if let Some(idx) = self.sessions.iter().position(|s| s.transport == transport) {
+            return &mut self.sessions[idx];
+        }
+        self.sessions.push(SessionStatus::new(transport, Stage::Idle));
+        self.sessions.last_mut().expect("just pushed")
+    }
+
+    /// 重算聚合阶段：取所有会话中最差的状态
+    pub fn recompute_stage(&mut self) {
+        let mut worst = Stage::Idle;
+        for session in &self.sessions {
+            if stage_rank(session.stage) > stage_rank(worst) {
+                worst = session.stage;
+            }
+        }
+        self.stage = worst;
+    }
+
+    /// 把某个 transport 下仍处于注册中的代理标记为失败
+    pub fn fail_registering(&mut self, transport: &str, reason: &str) {
+        for row in self.proxies.iter_mut() {
+            if row.transport.as_deref() == Some(transport) && row.stage == ProxyStage::Registering {
+                row.stage = ProxyStage::Failed;
+                row.error = Some(reason.to_string());
+            }
         }
     }
 }

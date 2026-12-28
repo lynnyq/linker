@@ -133,15 +133,28 @@ const STAGE_TEXT = {
   stopping: "正在断开…",
 };
 
+/// 运行态承载层徽标：TCP / UDP / TCP+UDP，UDP 带实际端口（已结束的会话不参与）
+function sessionBadge(status) {
+  const sessions = (status.sessions || []).filter((s) => s.stage && s.stage !== "idle");
+  if (!sessions.length) return "";
+  const names = sessions.map((s) => (s.transport || "").toUpperCase()).sort();
+  let text = names.join("+");
+  const udp = sessions.find((s) => s.transport === "udp" && s.udpPort);
+  if (udp) text += ` :${udp.udpPort}`;
+  return text;
+}
+
 function render() {
   const status = state.status;
   const stage = status.stage || "idle";
   const proxies = status.proxies || [];
   const registered = proxies.filter((p) => p.stage === "registered").length;
 
+  const badge = sessionBadge(status);
+  const stageText = STAGE_TEXT[stage] || stage;
   $("state-pill").dataset.stage = stage;
-  $("state-pill").textContent = STAGE_TEXT[stage] || stage;
-  $("kpi-state").textContent = STAGE_TEXT[stage] || stage;
+  $("state-pill").textContent = badge ? `${stageText} · ${badge}` : stageText;
+  $("kpi-state").textContent = stageText;
   $("kpi-proxies").textContent = `${registered} / ${proxies.length}`;
   $("kpi-in").textContent = formatBytes(status.totalIn);
   $("kpi-out").textContent = formatBytes(status.totalOut);
@@ -171,10 +184,12 @@ function proxyStatusCell(p) {
 function renderProxies(proxies) {
   const overview = $("overview-proxies");
   const table = $("proxies-table");
+  const transportCell = (p) =>
+    `<td class="mono tiny">${esc((p.transport || "—").toUpperCase())}</td>`;
 
   if (!proxies.length) {
-    overview.innerHTML = `<tr class="empty"><td colspan="5">尚无代理</td></tr>`;
-    table.innerHTML = `<tr class="empty"><td colspan="7">尚无代理</td></tr>`;
+    overview.innerHTML = `<tr class="empty"><td colspan="6">尚无代理</td></tr>`;
+    table.innerHTML = `<tr class="empty"><td colspan="9">尚无代理</td></tr>`;
     return;
   }
 
@@ -183,6 +198,7 @@ function renderProxies(proxies) {
       (p) => `<tr>
         <td>${esc(p.name)}</td>
         <td>${esc(p.type)}</td>
+        ${transportCell(p)}
         <td class="mono">${esc(p.localAddr || "—")} → ${p.remotePort ?? "—"}</td>
         <td>${proxyStatusCell(p)}</td>
         <td>${formatBytes(p.bytesIn + p.bytesOut)}</td>
@@ -195,6 +211,7 @@ function renderProxies(proxies) {
       (p) => `<tr>
         <td>${esc(p.name)}</td>
         <td>${esc(p.type)}</td>
+        ${transportCell(p)}
         <td class="mono">${esc(p.localAddr || "—")}</td>
         <td>${p.remotePort ?? "—"}</td>
         <td>${proxyStatusCell(p)}${p.error ? ` <span class="muted tiny">${esc(p.error)}</span>` : ""}</td>
@@ -450,9 +467,43 @@ function renderProfiles() {
 
   const cfg = state.currentConfig;
   $("current-summary").textContent = cfg
-    ? `${cfg.common.server_addr}:${cfg.common.server_port} · ${cfg.proxies.length} 个代理 · ${cfg.common.transport.toUpperCase()}`
+    ? `${cfg.common.server_addr}:${cfg.common.server_port} · ${cfg.proxies.length} 个代理 · ${configBadge(cfg)}`
     : "未选择配置档";
   render();
+}
+
+/// 由配置推导实际会建立的承载层集合（`proxy.transport ?? common.transport`）
+function configTransports(cfg) {
+  const fallback = (cfg.common && cfg.common.transport) || "tcp";
+  const modes = new Set();
+  (cfg.proxies || []).forEach((p) => modes.add(p.transport || fallback));
+  if (!modes.size) modes.add(fallback);
+  return modes;
+}
+
+/// 配置级徽标：TCP / UDP / TCP+UDP
+function configBadge(cfg) {
+  const modes = configTransports(cfg);
+  return ["tcp", "udp"].filter((m) => modes.has(m)).map((m) => m.toUpperCase()).join("+") || "TCP";
+}
+
+/// 会话预览：`2 条会话：tcp[ssh] · udp[socks · 自动]`
+function sessionPreview(cfg) {
+  const fallback = (cfg.common && cfg.common.transport) || "tcp";
+  const groups = new Map();
+  (cfg.proxies || []).forEach((p) => {
+    const mode = p.transport || fallback;
+    if (!groups.has(mode)) groups.set(mode, []);
+    groups.get(mode).push(p.name || "未命名");
+  });
+  if (!groups.size) return "0 条会话";
+  const parts = ["tcp", "udp"]
+    .filter((m) => groups.has(m))
+    .map((m) => {
+      const names = groups.get(m).join(", ");
+      return m === "udp" ? `udp[${names} · 自动]` : `tcp[${names}]`;
+    });
+  return `${groups.size} 条会话：${parts.join(" · ")}`;
 }
 
 async function loadCurrentConfig() {
@@ -612,7 +663,8 @@ function serverFormHtml() {
         </div></div>
       <div class="field"><label>UDP 端口</label>
         <input type="number" id="f-udp-port" min="1" max="65535" value="${c.udp_port ?? ""}"
-               placeholder="默认同服务器端口" /></div>
+               placeholder="留空=自动发现（通常 7001）" />
+        <span class="muted tiny">留空即由服务端握手能力自动下发；仅在服务端未广播时才手填</span></div>
     </div>
   </details>`;
 }
@@ -622,12 +674,10 @@ function proxyCardHtml(p, index) {
     (t) => `<option value="${t}" ${p.type === t ? "selected" : ""}>${t}</option>`,
   ).join("");
   const transportOptions = ["", "tcp", "udp"]
-    .map(
-      (t) =>
-        `<option value="${t}" ${(p.transport || "") === t ? "selected" : ""}>${
-          t === "" ? "跟随全局" : t
-        }</option>`,
-    )
+    .map((t) => {
+      const label = t === "" ? "跟随全局" : t === "udp" ? "udp（严格，不回退）" : "tcp";
+      return `<option value="${t}" ${(p.transport || "") === t ? "selected" : ""}>${label}</option>`;
+    })
     .join("");
   const remoteField = REMOTE_PORT_TYPES.includes(p.type)
     ? `<div class="field"><label>远端端口</label>
@@ -681,9 +731,15 @@ function proxyCardHtml(p, index) {
       ${secretField}
       ${userField}
       ${roleField}
-      <div class="field"><label>传输</label>
-        <select data-field="transport">${transportOptions}</select></div>
+      <div class="field"><label>隧道传输</label>
+        <select data-field="transport">${transportOptions}</select>
+        <span class="muted tiny">同 transport 的代理共用一条会话；严格性作用于整组</span></div>
     </div>
+    ${
+      p.type === "socks"
+        ? `<p class="muted tiny">SOCKS5 仅支持 CONNECT（TCP），本项只影响 client ↔ server 隧道承载</p>`
+        : ""
+    }
   </div>`;
 }
 
@@ -698,15 +754,16 @@ function proxiesFormHtml() {
 function transportFormHtml() {
   const c = editor.cfg.common;
   const u = editor.cfg.transport.udp;
+  const anyUdp = (editor.cfg.proxies || []).some((p) => p.transport === "udp");
   return `<div class="form-grid">
     <div class="field"><label>全局传输</label>
       <select id="f-transport">
         <option value="tcp" ${c.transport === "tcp" ? "selected" : ""}>tcp</option>
-        <option value="udp" ${c.transport === "udp" ? "selected" : ""}>udp</option>
+        <option value="udp" ${c.transport === "udp" ? "selected" : ""}>udp（优先，失败自动回退 TCP）</option>
       </select></div>
   </div>
-  <p class="muted tiny">选择 udp 时读取下方参数；单个代理可在「代理」页覆盖。</p>
-  <details class="advanced" ${c.transport === "udp" ? "open" : ""}>
+  <p class="muted tiny">选择 udp 时读取下方参数；单个代理可在「代理」页覆盖。任一同 transport 代理显式选择 udp 时，该组整体不回退 TCP。</p>
+  <details class="advanced" ${c.transport === "udp" || anyUdp ? "open" : ""}>
     <summary>UDP 传输参数</summary>
     <div class="form-grid">
       <div class="field"><label>MTU</label>
@@ -717,7 +774,7 @@ function transportFormHtml() {
         <input type="number" id="f-udp-keepalive" value="${u.keepalive_ms}" /></div>
       <div class="field"><label>握手超时 (ms)</label>
         <input type="number" id="f-udp-handshake" value="${u.handshake_timeout_ms}" /></div>
-      <div class="field"><label>握手失败回退 TCP</label>
+      <div class="field"><label>握手失败回退 TCP（严格组自动关闭）</label>
         <input type="checkbox" id="f-udp-fallback" ${u.fallback_to_tcp ? "checked" : ""} /></div>
       <div class="field"><label>FEC 开启</label>
         <input type="checkbox" id="f-fec-enabled" ${u.fec.enabled ? "checked" : ""} /></div>
@@ -750,8 +807,9 @@ function summaryHtml() {
     .join("");
   return `<div class="summary">
     <div class="summary-row"><strong>${esc(editor.name)}</strong>
-      <span class="muted tiny">${esc(c.common.server_addr)}:${c.common.server_port} · ${c.common.transport.toUpperCase()}</span></div>
+      <span class="muted tiny">${esc(c.common.server_addr)}:${c.common.server_port} · ${configBadge(c)}</span></div>
     ${rows || `<div class="muted tiny">还没有代理</div>`}
+    <div class="summary-row"><span class="muted tiny" id="session-preview">${esc(sessionPreview(c))}</span></div>
   </div>
   <div class="test-result" id="wizard-check">正在校验配置…</div>`;
 }
@@ -865,7 +923,6 @@ function normalize(cfg) {
       role: SECRET_TYPES.includes(p.type) ? p.role || "server" : "server",
     })),
   };
-  if (out.common.transport === "tcp") out.common.udp_port = null;
   return out;
 }
 
@@ -892,7 +949,9 @@ function localCheck(cfg) {
 function reportHtml(report) {
   const rows = (report.proxies || [])
     .map(
-      (p) => `<div class="tr-row"><span class="mono">${esc(p.name)}</span>
+      (p) => `<div class="tr-row"><span class="mono">${esc(p.name)} · ${esc(
+        p.transport || "tcp",
+      )} · ${p.remotePort ?? "—"}</span>
         ${p.ok ? `<span class="tag registered">${p.remotePort ?? "已注册"}</span>` : `<span class="tag failed">${esc(p.error || "失败")}</span>`}</div>`,
     )
     .join("");
@@ -1038,6 +1097,8 @@ function renderEditor() {
   if (editor.section === "server") form.innerHTML = serverFormHtml();
   else if (editor.section === "proxies") form.innerHTML = proxiesFormHtml();
   else form.innerHTML = transportFormHtml();
+  const preview = $("editor-sessions");
+  if (preview) preview.textContent = sessionPreview(editor.cfg);
 }
 
 function setEditorHint(text, kind) {
@@ -1363,7 +1424,7 @@ function bindEvents() {
   for (const id of ["wizard-body", "editor-form"]) {
     $(id).addEventListener("change", (e) => {
       const field = e.target.dataset.field;
-      if (field === "type" || e.target.id === "f-transport") {
+      if (field === "type" || field === "transport" || e.target.id === "f-transport") {
         collect();
         renderCurrentModal();
       }

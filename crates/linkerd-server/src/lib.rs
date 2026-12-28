@@ -75,7 +75,7 @@ impl Server {
         let bind_addr = &self.config.common.bind_addr;
         let addr = format!("{bind_addr}:{}", self.config.common.bind_port);
         let listener = TcpListener::bind(&addr).await?;
-        info!("linkerd-server listening on {addr}");
+        info!("tcp listening on {addr}");
 
         let tls_acceptor = if self.config.common.tls_only {
             let cert = self
@@ -114,21 +114,37 @@ impl Server {
             self.http_routes.clone(),
             self.dashboard.clone(),
         )?;
-        opts.capabilities = self.capabilities();
 
-        // UDP 传输开关（UDP/TCP 端口空间独立）
-        let mut udp_listener = if self.config.common.transport == TransportMode::Udp {
-            let udp_port = self.config.common.bind_udp_port.unwrap_or(self.config.common.bind_port);
-            let udp_addr = format!("{bind_addr}:{udp_port}")
-                .parse()
-                .map_err(|e| LinkerError::Config(format!("invalid udp bind addr: {e}")))?;
-            let udp_cfg = UdpTransportConfig::from(&self.config.transport.udp);
-            let listener = UdpListener::bind(udp_addr, udp_cfg)?;
-            info!(bind = %listener.local_addr(), "udp transport listener ready");
-            Some(listener)
-        } else {
-            None
-        };
+        // ---- UDP 监听 ----
+        // 先建监听，再据实际结果生成能力清单：未监听成功时不得广播 transport:udp*
+        let mut udp_listener = None;
+        let mut udp_port = None;
+        match resolve_udp_listener(&self.config) {
+            UdpPlan::Off => info!("udp listener disabled by config (tcp only)"),
+            UdpPlan::Listen { port, explicit } => {
+                let udp_addr = format!("{bind_addr}:{port}")
+                    .parse()
+                    .map_err(|e| LinkerError::Config(format!("invalid udp bind addr: {e}")))?;
+                let udp_cfg = UdpTransportConfig::from(&self.config.transport.udp);
+                match UdpListener::bind(udp_addr, udp_cfg) {
+                    Ok(listener) => {
+                        let local = listener.local_addr();
+                        info!("udp transport listening on {local}");
+                        udp_port = Some(local.port());
+                        udp_listener = Some(listener);
+                    }
+                    Err(e) if explicit => {
+                        return Err(LinkerError::Config(format!(
+                            "udp listener bind {udp_addr} failed: {e}"
+                        )));
+                    }
+                    Err(e) => {
+                        tracing::error!("udp listener disabled (bind failed): {e}，本次仅提供 TCP");
+                    }
+                }
+            }
+        }
+        opts.capabilities = self.capabilities(udp_port);
 
         loop {
             tokio::select! {
@@ -188,7 +204,10 @@ impl Server {
                         None => Some(YamuxServerConnection::new(stream)),
                     };
                     if let Some(yamux) = yamux {
-                        spawn_session(Some(yamux), opts.clone());
+                        // TCP accept 路径显式标注承载层，避免沿用配置里的 udp
+                        let mut tcp_opts = opts.clone();
+                        tcp_opts.transport = TransportMode::Tcp;
+                        spawn_session(Some(yamux), tcp_opts);
                     }
                 }
             }
@@ -209,12 +228,16 @@ impl Server {
     }
 
     /// 服务端实际支持的能力（proxy 类型 + transport）
-    fn capabilities(&self) -> Vec<String> {
+    ///
+    /// `udp_port` 为本次实际监听成功的 UDP 端口；`None` 表示未监听，不广播任何 UDP 能力。
+    fn capabilities(&self, udp_port: Option<u16>) -> Vec<String> {
         let mut caps: Vec<String> =
             ["tcp", "udp", "http", "stcp", "xtcp", "socks"].iter().map(|s| s.to_string()).collect();
         caps.push("transport:tcp".into());
-        if self.config.common.transport == TransportMode::Udp {
+        if let Some(port) = udp_port {
+            // 裸值供旧客户端精确匹配，带端口值供新客户端自动发现
             caps.push("transport:udp".into());
+            caps.push(format!("transport:udp:{port}"));
         }
         // 出站策略默认拒绝私网时，明确告知 client 这是受限能力
         if let Ok(policy) = EgressPolicy::new(
@@ -226,6 +249,27 @@ impl Server {
             }
         }
         caps
+    }
+}
+
+/// UDP 监听计划
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpPlan {
+    /// 不监听 UDP
+    Off,
+    /// 监听 UDP；`explicit = true` 表示用户显式配置过（绑定失败必须中止启动）
+    Listen { port: u16, explicit: bool },
+}
+
+/// 由配置推导 UDP 监听计划（纯函数，便于单测）
+pub fn resolve_udp_listener(config: &ServerConfig) -> UdpPlan {
+    if !config.common.udp_enabled() {
+        return UdpPlan::Off;
+    }
+    UdpPlan::Listen {
+        port: config.common.effective_udp_port(),
+        // 写了 transport 或 bind_udp_port 任一，即视为显式指定，绑定失败不降级
+        explicit: config.common.transport.is_some() || config.common.bind_udp_port.is_some(),
     }
 }
 
@@ -270,7 +314,10 @@ mod tests {
     use linkerd_config::server::{Common, DashboardConfig, MetricsConfig, ServerConfig};
     use linkerd_config::transport::TransportSection;
 
-    fn server_with_transport(transport: TransportMode, bind_udp_port: Option<u16>) -> Server {
+    fn server_with_transport(
+        transport: Option<TransportMode>,
+        bind_udp_port: Option<u16>,
+    ) -> Server {
         Server::new(ServerConfig {
             common: Common {
                 bind_addr: "127.0.0.1".into(),
@@ -287,10 +334,52 @@ mod tests {
 
     #[test]
     fn udp_capability_requires_an_active_udp_listener() {
-        let tcp = server_with_transport(TransportMode::Tcp, Some(7001));
-        assert!(!tcp.capabilities().contains(&"transport:udp".to_string()));
+        let tcp = server_with_transport(Some(TransportMode::Tcp), Some(7001));
+        assert!(!tcp.capabilities(None).contains(&"transport:udp".to_string()));
 
-        let udp = server_with_transport(TransportMode::Udp, None);
-        assert!(udp.capabilities().contains(&"transport:udp".to_string()));
+        let udp = server_with_transport(Some(TransportMode::Udp), None);
+        let caps = udp.capabilities(Some(7000));
+        assert!(caps.contains(&"transport:udp".to_string()));
+        assert!(caps.contains(&"transport:udp:7000".to_string()));
+        assert!(caps.contains(&"transport:tcp".to_string()));
+    }
+
+    #[test]
+    fn udp_capabilities_absent_when_listener_off() {
+        let server = server_with_transport(None, Some(0));
+        let caps = server.capabilities(None);
+        assert!(
+            caps.iter().all(|c| !c.starts_with("transport:udp")),
+            "关闭 UDP 时不得广播 UDP 能力"
+        );
+    }
+
+    #[test]
+    fn resolve_udp_plan_matrix() {
+        // 默认双监听：未写 transport / 未写端口
+        assert_eq!(
+            resolve_udp_listener(&server_with_transport(None, None).config),
+            UdpPlan::Listen { port: 7001, explicit: false }
+        );
+        // 显式端口
+        assert_eq!(
+            resolve_udp_listener(&server_with_transport(None, Some(7100)).config),
+            UdpPlan::Listen { port: 7100, explicit: true }
+        );
+        // 0 = 关闭
+        assert_eq!(
+            resolve_udp_listener(&server_with_transport(None, Some(0)).config),
+            UdpPlan::Off
+        );
+        // 旧配置 transport = udp 且未写端口：复用 bind_port
+        assert_eq!(
+            resolve_udp_listener(&server_with_transport(Some(TransportMode::Udp), None).config),
+            UdpPlan::Listen { port: 7000, explicit: true }
+        );
+        // transport = tcp：关闭
+        assert_eq!(
+            resolve_udp_listener(&server_with_transport(Some(TransportMode::Tcp), None).config),
+            UdpPlan::Off
+        );
     }
 }

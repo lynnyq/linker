@@ -20,10 +20,13 @@
 ## 2. 设计原则
 
 1. **只加不改**：代理层（tcp/http/socks/stcp/xtcp）、yamux、协议信封、TLS 全部不动。
-2. **默认 TCP**：`transport = "tcp"` 保持现状，UDP 为可选开关，失败可自动回退。
-3. **复用泛型边界**：`linkerd-yamux` 已泛型化为 `S: AsyncRead + AsyncWrite + Unpin + Send + 'static`，
+2. **服务端默认双监听**：`7000/tcp` 与 `7001/udp` 同时开启（`bind_udp_port = 0` 可关闭 UDP），
+   客户端逐代理选择承载层；旧的 `transport = "udp"` 单值开关已弃用但保留兼容。
+3. **端口自动发现**：UDP 端口随握手能力下发（`transport:udp:<port>`），客户端 `udp_port` 留空即可，
+   无需与服务端 `bind_udp_port` 手工对齐。
+4. **复用泛型边界**：`linkerd-yamux` 已泛型化为 `S: AsyncRead + AsyncWrite + Unpin + Send + 'static`，
    新传输层只要实现该 trait，`YamuxClientConnection::new(stream)` / `YamuxServerConnection::new(stream)` 零改动。
-4. **安全模型不变**：可靠流之上仍然走现有 TLS（可选）与 framed 握手 + token；UDP 层的包头不参与认证，
+5. **安全模型不变**：可靠流之上仍然走现有 TLS（可选）与 framed 握手 + token；UDP 层的包头不参与认证，
    但 TLS 保证载荷完整性，包头被伪造最多造成重传或丢连接，不会造成数据篡改。
 
 ## 3. 分层结构
@@ -174,13 +177,19 @@ let yamux = YamuxClientConnection::new(udp);   // 现有泛型直接接受
 
 ```toml
 [common]
-transport = "tcp"          # tcp | udp
+# server: 不写 bind_udp_port 即默认监听 7001/udp；写 0 关闭 UDP
+# bind_udp_port = 7001
+# server: transport 已弃用，仅用于兼容旧配置
+# client: 全局默认承载层
+# transport = "tcp"
+# client: 留空即从握手能力自动发现
+# udp_port = 7001
 
 [transport.udp]
 mtu = 1200
 window = 4194304
 keepalive_ms = 15000
-fallback_to_tcp = true     # UDP 握手失败自动回退
+fallback_to_tcp = true     # UDP 握手失败自动回退（严格组强制关闭）
 
 [transport.udp.fec]
 enabled = false
@@ -196,7 +205,8 @@ gain = 1.25
 
 校验规则（启动时 `--dry-run` 可验证）：
 - `mtu ∈ [576, 1500]`；`window ≥ 64 KiB`；`parity_shards < data_shards`
-- `tcp` 模式下忽略 `[transport.udp]`，但要给出提示
+- 服务端 UDP 未开启（`bind_udp_port = 0` 或 `transport = "tcp"`）时忽略 `[transport.udp]`
+- `transport = "tcp"` 与 `bind_udp_port > 0`、`transport = "udp"` 与 `bind_udp_port = 0` 视为配置矛盾，直接报错
 
 ## 10. 改动清单
 

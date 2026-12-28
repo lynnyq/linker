@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use linkerd_config::client::{ClientConfig, ProxyItem, ProxyRole};
 use linkerd_config::transport::TransportMode;
@@ -116,6 +116,16 @@ impl ClientSession {
         }
     }
 
+    /// 整组无法建链时，把该组代理逐个标失败（GUI / 测试连接据此归因）
+    fn emit_group_failure(&self, proxies: &[ProxyItem], reason: &str) {
+        for proxy in proxies {
+            self.emit(SessionEvent::ProxyFailed {
+                name: proxy.name.clone(),
+                error: reason.to_string(),
+            });
+        }
+    }
+
     fn is_cancelled(&self) -> bool {
         self.hooks.cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
     }
@@ -172,45 +182,122 @@ impl ClientSession {
             self.start_local_listeners();
         }
 
-        // 按 proxy 分流：每个 transport 一条独立会话（TCP 与 UDP 可并存）
-        let default_mode = self.config.common.transport;
-        if self.config.proxies.iter().all(|p| p.transport.is_none()) {
-            return self.run_with_backoff().await;
+        // 内存副本：自动发现的 UDP 端口只写这里，不回写用户配置文件
+        let mut base = self.config.clone();
+
+        // ---- UDP 能力探测（存在 udp 分组时：自动发现端口 + 显式端口比对）----
+        let udp_used = base
+            .proxies
+            .iter()
+            .any(|p| p.transport.unwrap_or(base.common.transport) == TransportMode::Udp);
+        let mut server_udp_missing = false;
+        if udp_used {
+            match self.cancellable(transport::discover_udp_endpoint(&base)).await {
+                Some(Ok(discovery)) => {
+                    match (base.common.udp_port, discovery.port()) {
+                        // 显式配置优先，只做比对
+                        (Some(explicit), Some(discovered)) => {
+                            if explicit != discovered {
+                                warn!(
+                                    explicit_udp_port = explicit,
+                                    server_udp_port = discovered,
+                                    "配置的 udp_port 与服务端广播的 UDP 端口不一致，按显式配置连接"
+                                );
+                            }
+                        }
+                        (Some(explicit), None) => {
+                            if discovery.udp_explicitly_absent() {
+                                server_udp_missing = true;
+                                warn!(
+                                    udp_port = explicit,
+                                    "服务端未开启 UDP（能力清单无 transport:udp），严格 UDP 代理会直接失败而不是回退 TCP"
+                                );
+                            } else {
+                                warn!("服务端未广播 UDP 端口，沿用显式配置的 udp_port");
+                            }
+                        }
+                        (None, Some(port)) => {
+                            info!(udp_port = port, "discovered server udp port");
+                            base.common.udp_port = Some(port);
+                        }
+                        // 旧服务端：声明支持 UDP 但没有端口信息 → 退回 server_port
+                        (None, None) if discovery.udp_supported() => {
+                            warn!(
+                                "服务端未广播 UDP 端口（旧服务端），沿用 server_port 作为 UDP 端口"
+                            );
+                        }
+                        (None, None) => {
+                            if discovery.udp_explicitly_absent() {
+                                server_udp_missing = true;
+                                warn!(
+                                    "服务端未开启 UDP（能力清单无 transport:udp），严格 UDP 代理会直接失败而不是回退 TCP"
+                                );
+                            } else {
+                                // 极旧服务端：没有 transport:* 能力，不拦截，按旧行为连接
+                                warn!(
+                                    "服务端未声明承载层能力（旧服务端），沿用 server_port 作为 UDP 端口"
+                                );
+                            }
+                        }
+                    }
+                }
+                // 鉴权失败重试无意义，直接中止启动
+                Some(Err(LinkerError::Auth(msg))) => return Err(LinkerError::Auth(msg)),
+                Some(Err(e)) => {
+                    warn!(error = %e, "udp endpoint discovery failed, using configured/fallback port");
+                }
+                None => return Err(cancelled_error()),
+            }
         }
 
-        let mut groups: HashMap<TransportMode, Vec<ProxyItem>> = HashMap::new();
-        for proxy in &self.config.proxies {
-            groups.entry(proxy.transport.unwrap_or(default_mode)).or_default().push(proxy.clone());
+        // 按 proxy 分流：每个 transport 一条独立会话（TCP 与 UDP 可并存）
+        let mut groups = group_by_transport(&base);
+        if groups.is_empty() {
+            let child = Self::with_slots(base, self.slots.clone(), self.hooks.clone());
+            return child.run_with_backoff().await;
         }
-        if groups.len() <= 1 {
-            let (mode, proxies) = match groups.into_iter().next() {
-                Some(v) => v,
-                None => return self.run_with_backoff().await,
-            };
-            if mode == default_mode {
-                return self.run_with_backoff().await;
+
+        // 单组：直接跑，但 strict 语义同样生效
+        if groups.len() == 1 {
+            let (mode, proxies, strict) = groups.pop().expect("groups is not empty");
+            if let Some(reason) = strict_udp_unavailable(mode, strict, server_udp_missing) {
+                self.emit_group_failure(&proxies, &reason);
+                self.emit(SessionEvent::Disconnected {
+                    transport: mode,
+                    reason: reason.clone(),
+                    retry_in_ms: None,
+                });
+                return Err(LinkerError::Protocol(reason));
             }
-            let mut cfg = self.config.clone();
-            cfg.common.transport = mode;
-            cfg.proxies = proxies;
+            let cfg = group_config(&base, mode, proxies, strict);
             let child = Self::with_slots(cfg, self.slots.clone(), self.hooks.clone());
             return child.run_with_backoff().await;
         }
 
-        let (done_tx, mut done_rx) = mpsc::channel::<LinkerResult<()>>(groups.len().max(1));
+        let group_count = groups.len();
+        let (done_tx, mut done_rx) = mpsc::channel::<LinkerResult<()>>(group_count.max(1));
         let group_cancel = self
             .hooks
             .cancel
             .as_ref()
             .map_or_else(CancellationToken::new, CancellationToken::child_token);
         let mut tasks = Vec::with_capacity(groups.len());
-        for (mode, proxies) in groups {
-            let mut cfg = self.config.clone();
-            cfg.common.transport = mode;
-            cfg.proxies = proxies;
+        for (mode, proxies, strict) in groups {
+            // 能力已明确不支持 UDP 的严格组：在发起点判失败，不进入建链空转
+            if let Some(reason) = strict_udp_unavailable(mode, strict, server_udp_missing) {
+                self.emit_group_failure(&proxies, &reason);
+                self.emit(SessionEvent::Disconnected {
+                    transport: mode,
+                    reason: reason.clone(),
+                    retry_in_ms: None,
+                });
+                continue;
+            }
+            let cfg = group_config(&base, mode, proxies, strict);
             info!(
                 transport = mode.as_str(),
                 proxies = cfg.proxies.len(),
+                strict,
                 "starting transport session"
             );
             let done_tx = done_tx.clone();
@@ -254,6 +341,7 @@ impl ClientSession {
 
     /// 带指数退避的重连循环
     async fn run_with_backoff(&self) -> LinkerResult<()> {
+        let transport = self.config.common.transport;
         let mut attempt: u32 = 0;
         loop {
             if self.is_cancelled() {
@@ -284,6 +372,7 @@ impl ClientSession {
                     // 鉴权失败重试没有意义，直接收尾，让 UI 提示用户改 token
                     if matches!(e, LinkerError::Auth(_)) {
                         self.emit(SessionEvent::Disconnected {
+                            transport,
                             reason: e.to_string(),
                             retry_in_ms: None,
                         });
@@ -301,10 +390,15 @@ impl ClientSession {
             attempt = attempt.saturating_add(1);
 
             self.emit(SessionEvent::Disconnected {
+                transport,
                 reason,
                 retry_in_ms: Some(wait.as_millis() as u64),
             });
-            self.emit(SessionEvent::Reconnecting { attempt, delay_ms: wait.as_millis() as u64 });
+            self.emit(SessionEvent::Reconnecting {
+                transport,
+                attempt,
+                delay_ms: wait.as_millis() as u64,
+            });
 
             metrics::counter!(linkerd_core::metrics::names::RECONNECT_ATTEMPTS_TOTAL).increment(1);
             info!(attempt, wait_secs = wait.as_secs(), "backoff: reconnecting in {wait:?}");
@@ -340,17 +434,36 @@ impl ClientSession {
         // 校验服务端能力：transport 与 proxy 类型都必须被支持
         check_transport_capability(&hs.capabilities, mode)?;
 
+        // 显式配置的 UDP 端口与服务端广播不一致时提示（启动阶段的探测已告警，这里兜底）
+        if let (Some(explicit), Some(discovered)) =
+            (self.config.common.udp_port, parse_udp_endpoint(&hs.capabilities))
+            && explicit != discovered
+        {
+            debug!(
+                explicit_udp_port = explicit,
+                server_udp_port = discovered,
+                "配置的 udp_port 与服务端广播的 UDP 端口不一致，按显式配置连接"
+            );
+        }
+
+        let udp_port = if mode == TransportMode::Udp {
+            Some(self.config.common.effective_udp_port())
+        } else {
+            None
+        };
         self.emit(SessionEvent::Connected {
             session_id,
             transport: mode,
+            requested_transport: self.config.common.transport,
             connected_at_ms: now_ms(),
+            udp_port,
         });
 
         // 把本会话句柄发布给常驻 listener；会话结束由 guard 清空
         let _slot_guard = self.publish_slots(&yamux, session_id, &hs.capabilities);
 
         let registry =
-            self.register_proxies(&mut control, &yamux, session_id, &hs.capabilities).await?;
+            self.register_proxies(&mut control, &yamux, session_id, mode, &hs.capabilities).await?;
 
         info!(session_id, "all proxies registered; entering main loop");
         session::run_main_loop(MainLoopArgs {
@@ -405,6 +518,7 @@ impl ClientSession {
         control: &mut linkerd_protocol::framed::FramedStream<linkerd_yamux::YamuxStream>,
         yamux: &YamuxClientConnection,
         session_id: u32,
+        mode: TransportMode,
         capabilities: &[String],
     ) -> LinkerResult<ProxyRegistry> {
         let mut entries: HashMap<String, ProxyEntry> = HashMap::new();
@@ -520,6 +634,7 @@ impl ClientSession {
                 name: proxy.name.clone(),
                 proxy_type: proxy.proxy_type.clone(),
                 remote_port,
+                transport: mode,
             });
 
             // XTCP owner：主动做 NAT 探测并通过控制流上报
@@ -629,6 +744,63 @@ fn check_transport_capability(capabilities: &[String], mode: TransportMode) -> L
     }
 }
 
+/// 从服务端能力清单解析 UDP 端口（`transport:udp:<port>`）
+///
+/// 新服务端会同时广播裸值 `transport:udp`（旧客户端精确匹配用）与带端口值；
+/// 这里只取第一个可解析的端口，没有任何带端口形式时返回 `None`（兼容旧服务端）。
+pub(crate) fn parse_udp_endpoint(capabilities: &[String]) -> Option<u16> {
+    capabilities
+        .iter()
+        .filter_map(|c| c.strip_prefix("transport:udp:"))
+        .find_map(|port| port.parse::<u16>().ok())
+}
+
+/// 按 transport 分组：每个 transport 一条会话，并计算该组是否严格
+///
+/// `strict = 组内任一代理显式声明了该 transport`（`proxy.transport == Some(mode)`）。
+fn group_by_transport(config: &ClientConfig) -> Vec<(TransportMode, Vec<ProxyItem>, bool)> {
+    let default_mode = config.common.transport;
+    let mut map: HashMap<TransportMode, (Vec<ProxyItem>, bool)> = HashMap::new();
+    for proxy in &config.proxies {
+        let mode = proxy.transport.unwrap_or(default_mode);
+        let entry = map.entry(mode).or_insert_with(|| (Vec::new(), false));
+        entry.0.push(proxy.clone());
+        if proxy.transport.is_some() {
+            entry.1 = true;
+        }
+    }
+    map.into_iter().map(|(mode, (proxies, strict))| (mode, proxies, strict)).collect()
+}
+
+/// 由父配置派生子会话配置：固定 transport、只保留本组代理，严格组禁止回退 TCP
+fn group_config(
+    base: &ClientConfig,
+    mode: TransportMode,
+    proxies: Vec<ProxyItem>,
+    strict: bool,
+) -> ClientConfig {
+    let mut cfg = base.clone();
+    cfg.common.transport = mode;
+    cfg.proxies = proxies;
+    if strict {
+        cfg.transport.udp.fallback_to_tcp = false;
+    }
+    cfg
+}
+
+/// 严格 UDP 组在「服务端明确不支持 UDP」时返回失败原因（含 udp 字样，便于 GUI 归因）
+fn strict_udp_unavailable(
+    mode: TransportMode,
+    strict: bool,
+    server_udp_missing: bool,
+) -> Option<String> {
+    if mode == TransportMode::Udp && strict && server_udp_missing {
+        Some("服务端未广播 udp 能力（transport:udp），严格 UDP 代理不会回退 TCP".into())
+    } else {
+        None
+    }
+}
+
 /// 该 proxy 是否需要在本地监听（socks / stcp visitor / xtcp visitor）
 fn needs_local_listener(proxy: &ProxyItem) -> bool {
     match proxy.proxy_type.to_lowercase().as_str() {
@@ -664,5 +836,115 @@ mod tests {
         let caps = caps(&["tcp", "transport:tcp"]);
         check_transport_capability(&caps, TransportMode::Tcp).expect("tcp declared");
         assert!(check_transport_capability(&caps, TransportMode::Udp).is_err());
+    }
+
+    #[test]
+    fn parse_udp_endpoint_variants() {
+        // 裸值（旧服务端）：没有端口信息
+        assert_eq!(parse_udp_endpoint(&caps(&["transport:tcp", "transport:udp"])), None);
+        // 带端口（新服务端）
+        assert_eq!(
+            parse_udp_endpoint(&caps(&["transport:tcp", "transport:udp", "transport:udp:7001"])),
+            Some(7001)
+        );
+        // 两者共存时优先带端口值
+        assert_eq!(parse_udp_endpoint(&caps(&["transport:udp:7002", "transport:udp"])), Some(7002));
+        // 完全没有 transport:* （极旧服务端）
+        assert_eq!(parse_udp_endpoint(&caps(&["tcp", "udp", "http"])), None);
+        // 非法端口跳过，取下一个可解析值
+        assert_eq!(
+            parse_udp_endpoint(&caps(&["transport:udp:abc", "transport:udp:7003"])),
+            Some(7003)
+        );
+        // 空清单
+        assert_eq!(parse_udp_endpoint(&[]), None);
+    }
+
+    fn proxy_item(name: &str, transport: Option<TransportMode>) -> ProxyItem {
+        ProxyItem {
+            name: name.into(),
+            proxy_type: "tcp".into(),
+            local_ip: "127.0.0.1".into(),
+            local_port: 22,
+            remote_port: None,
+            custom_domains: Vec::new(),
+            secret_key: None,
+            username: None,
+            transport,
+            role: ProxyRole::Server,
+        }
+    }
+
+    fn client_config(global: TransportMode, proxies: Vec<ProxyItem>) -> ClientConfig {
+        ClientConfig {
+            common: linkerd_config::client::Common {
+                server_addr: "127.0.0.1".into(),
+                server_port: 7000,
+                transport: global,
+                ..Default::default()
+            },
+            transport: linkerd_config::transport::TransportSection::default(),
+            proxies,
+        }
+    }
+
+    #[test]
+    fn implicit_udp_group_is_not_strict() {
+        let cfg =
+            client_config(TransportMode::Udp, vec![proxy_item("a", None), proxy_item("b", None)]);
+        let groups = group_by_transport(&cfg);
+        assert_eq!(groups.len(), 1, "全隐性 udp 只有一条 udp 会话");
+        let (mode, proxies, strict) = &groups[0];
+        assert_eq!(*mode, TransportMode::Udp);
+        assert_eq!(proxies.len(), 2);
+        assert!(!strict, "没有任何代理显式声明 udp 时不严格");
+        // 非严格组保留用户的回退开关（默认 true）
+        let child = group_config(&cfg, *mode, proxies.clone(), *strict);
+        assert!(child.transport.udp.fallback_to_tcp);
+    }
+
+    #[test]
+    fn explicit_udp_makes_whole_group_strict_without_splitting() {
+        let cfg = client_config(
+            TransportMode::Udp,
+            vec![proxy_item("socks", Some(TransportMode::Udp)), proxy_item("ssh", None)],
+        );
+        let groups = group_by_transport(&cfg);
+        assert_eq!(groups.len(), 1, "全局 udp + 显式 udp 仍是一条 udp 会话");
+        let (mode, proxies, strict) = &groups[0];
+        assert_eq!(*mode, TransportMode::Udp);
+        assert!(strict, "组内任一代理显式声明即整组严格");
+        assert_eq!(proxies.len(), 2);
+
+        // 早退分支（单组）也必须套用 strict：禁止回退 TCP
+        let child = group_config(&cfg, *mode, proxies.clone(), *strict);
+        assert!(!child.transport.udp.fallback_to_tcp, "严格组必须强制关闭回退");
+        assert_eq!(child.common.transport, TransportMode::Udp);
+    }
+
+    #[test]
+    fn mixed_transports_split_into_two_groups() {
+        let cfg = client_config(
+            TransportMode::Tcp,
+            vec![proxy_item("socks", Some(TransportMode::Udp)), proxy_item("ssh", None)],
+        );
+        let groups = group_by_transport(&cfg);
+        assert_eq!(groups.len(), 2, "tcp 与 udp 各一条会话");
+        let udp = groups.iter().find(|(m, _, _)| *m == TransportMode::Udp).expect("udp group");
+        let tcp = groups.iter().find(|(m, _, _)| *m == TransportMode::Tcp).expect("tcp group");
+        assert!(udp.2, "显式 udp 组严格");
+        assert!(!tcp.2, "跟随全局的 tcp 组不严格");
+        assert_eq!(udp.1[0].name, "socks");
+        assert_eq!(tcp.1[0].name, "ssh");
+    }
+
+    #[test]
+    fn strict_udp_requires_server_capability() {
+        assert!(strict_udp_unavailable(TransportMode::Udp, true, true).is_some());
+        assert!(strict_udp_unavailable(TransportMode::Udp, false, true).is_none());
+        assert!(strict_udp_unavailable(TransportMode::Udp, true, false).is_none());
+        assert!(strict_udp_unavailable(TransportMode::Tcp, true, true).is_none());
+        let reason = strict_udp_unavailable(TransportMode::Udp, true, true).unwrap();
+        assert!(reason.contains("udp"), "失败原因必须包含 udp 便于归因: {reason}");
     }
 }

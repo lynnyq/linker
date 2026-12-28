@@ -86,13 +86,13 @@ async fn maybe_notify(app: &AppHandle, event: &SessionEvent) {
                 .unwrap_or_else(|| "服务器".into());
             ("Linker 已连接", format!("已连接到 {name}"))
         }
-        SessionEvent::Disconnected { reason, retry_in_ms: Some(_) } => {
+        SessionEvent::Disconnected { reason, retry_in_ms: Some(_), .. } => {
             if DISCONNECT_NOTIFIED.swap(true, Ordering::SeqCst) {
                 return;
             }
             ("Linker 连接断开", format!("{reason}，正在自动重连"))
         }
-        SessionEvent::Disconnected { reason, retry_in_ms: None } => {
+        SessionEvent::Disconnected { reason, retry_in_ms: None, .. } => {
             ("Linker 已停止重连", reason.clone())
         }
         SessionEvent::Reconnecting { attempt: 3, .. } => {
@@ -110,25 +110,47 @@ async fn maybe_notify(app: &AppHandle, event: &SessionEvent) {
 fn apply(status: &mut GuiStatus, event: &SessionEvent) {
     match event {
         SessionEvent::Connecting { transport } => {
-            status.stage = Stage::Connecting;
-            status.transport = Some(transport.as_str().to_string());
+            let session = status.session_mut(transport.as_str());
+            session.stage = Stage::Connecting;
             status.retry_in_ms = None;
+            status.recompute_stage();
         }
-        SessionEvent::Connected { session_id, transport, connected_at_ms } => {
-            status.stage = Stage::Connected;
-            status.session_id = Some(*session_id);
-            status.transport = Some(transport.as_str().to_string());
-            status.connected_at_ms = Some(*connected_at_ms);
+        SessionEvent::Connected {
+            session_id,
+            transport,
+            requested_transport,
+            connected_at_ms,
+            udp_port,
+        } => {
+            // 发生回退时，配置期望的承载层不会再有会话：把它清回 Idle，避免聚合一直停在 Connecting
+            if requested_transport != transport {
+                let abandoned = requested_transport.as_str().to_string();
+                if let Some(session) = status.sessions.iter_mut().find(|s| s.transport == abandoned)
+                {
+                    session.stage = Stage::Idle;
+                    session.session_id = None;
+                    session.connected_at_ms = None;
+                    session.udp_port = None;
+                }
+            }
+            let session = status.session_mut(transport.as_str());
+            session.stage = Stage::Connected;
+            session.session_id = Some(*session_id);
+            session.connected_at_ms = Some(*connected_at_ms);
+            session.udp_port = *udp_port;
             status.attempt = None;
             status.retry_in_ms = None;
             status.last_error = None;
+            status.recompute_stage();
         }
-        SessionEvent::ProxyRegistered { name, proxy_type, remote_port } => {
+        SessionEvent::ProxyRegistered { name, proxy_type, remote_port, transport } => {
+            let transport = Some(transport.as_str().to_string());
             match status.proxies.iter_mut().find(|p| &p.name == name) {
                 Some(row) => {
                     row.stage = ProxyStage::Registered;
                     row.remote_port = Some(*remote_port);
                     row.error = None;
+                    row.transport = transport;
                 }
                 None => status.proxies.push(ProxyStatus {
                     name: name.clone(),
@@ -137,6 +159,7 @@ fn apply(status: &mut GuiStatus, event: &SessionEvent) {
                     remote_port: Some(*remote_port),
                     stage: ProxyStage::Registered,
                     error: None,
+                    transport,
                     bytes_in: 0,
                     bytes_out: 0,
                 }),
@@ -148,27 +171,38 @@ fn apply(status: &mut GuiStatus, event: &SessionEvent) {
                 row.error = Some(error.clone());
             }
         }
-        SessionEvent::Disconnected { reason, retry_in_ms } => {
+        SessionEvent::Disconnected { transport, reason, retry_in_ms } => {
             status.last_error = Some(reason.clone());
             status.retry_in_ms = *retry_in_ms;
-            if retry_in_ms.is_some() {
-                status.stage = Stage::Reconnecting;
-            } else {
-                // 鉴权失败等不可重试场景：直接回 Idle
-                status.stage = Stage::Idle;
-                status.session_id = None;
+            let name = transport.as_str().to_string();
+            let stage = if retry_in_ms.is_some() { Stage::Reconnecting } else { Stage::Idle };
+            let session = status.session_mut(&name);
+            session.stage = stage;
+            session.session_id = None;
+            if retry_in_ms.is_none() {
+                session.connected_at_ms = None;
+                session.udp_port = None;
             }
+            // 该 transport 下仍停在注册中的代理不会再有结果：直接标失败并给出原因
+            status.fail_registering(&name, reason);
+            status.recompute_stage();
         }
-        SessionEvent::Reconnecting { attempt, delay_ms } => {
-            status.stage = Stage::Reconnecting;
+        SessionEvent::Reconnecting { transport, attempt, delay_ms } => {
             status.attempt = Some(*attempt);
             status.retry_in_ms = Some(*delay_ms);
+            status.session_mut(transport.as_str()).stage = Stage::Reconnecting;
+            status.recompute_stage();
         }
         SessionEvent::Stopped => {
-            status.stage = Stage::Idle;
-            status.session_id = None;
+            for session in &mut status.sessions {
+                session.stage = Stage::Idle;
+                session.session_id = None;
+                session.connected_at_ms = None;
+                session.udp_port = None;
+            }
             status.attempt = None;
             status.retry_in_ms = None;
+            status.recompute_stage();
         }
     }
 }
@@ -179,33 +213,137 @@ fn event_payload(event: &SessionEvent) -> serde_json::Value {
         SessionEvent::Connecting { transport } => {
             json!({ "kind": "connecting", "transport": transport.as_str() })
         }
-        SessionEvent::Connected { session_id, transport, connected_at_ms } => json!({
+        SessionEvent::Connected {
+            session_id,
+            transport,
+            requested_transport,
+            connected_at_ms,
+            udp_port,
+        } => json!({
             "kind": "connected",
             "sessionId": session_id,
             "transport": transport.as_str(),
+            "requestedTransport": requested_transport.as_str(),
             "connectedAtMs": connected_at_ms,
+            "udpPort": udp_port,
         }),
-        SessionEvent::ProxyRegistered { name, proxy_type, remote_port } => json!({
+        SessionEvent::ProxyRegistered { name, proxy_type, remote_port, transport } => json!({
             "kind": "proxyRegistered",
             "name": name,
             "proxyType": proxy_type,
             "remotePort": remote_port,
+            "transport": transport.as_str(),
         }),
         SessionEvent::ProxyFailed { name, error } => json!({
             "kind": "proxyFailed",
             "name": name,
             "error": error,
         }),
-        SessionEvent::Disconnected { reason, retry_in_ms } => json!({
+        SessionEvent::Disconnected { transport, reason, retry_in_ms } => json!({
             "kind": "disconnected",
+            "transport": transport.as_str(),
             "reason": reason,
             "retryInMs": retry_in_ms,
         }),
-        SessionEvent::Reconnecting { attempt, delay_ms } => json!({
+        SessionEvent::Reconnecting { transport, attempt, delay_ms } => json!({
             "kind": "reconnecting",
+            "transport": transport.as_str(),
             "attempt": attempt,
             "delayMs": delay_ms,
         }),
         SessionEvent::Stopped => json!({ "kind": "stopped" }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkerd_config::client::{ClientConfig, Common, ProxyItem, ProxyRole};
+    use linkerd_config::transport::{TransportMode, TransportSection};
+
+    fn proxy(name: &str, transport: Option<TransportMode>) -> ProxyItem {
+        ProxyItem {
+            name: name.into(),
+            proxy_type: "tcp".into(),
+            local_ip: "127.0.0.1".into(),
+            local_port: 22,
+            remote_port: None,
+            custom_domains: Vec::new(),
+            secret_key: None,
+            username: None,
+            transport,
+            role: ProxyRole::Server,
+        }
+    }
+
+    fn client_config(global: TransportMode, proxies: Vec<ProxyItem>) -> ClientConfig {
+        ClientConfig {
+            common: Common {
+                server_addr: "127.0.0.1".into(),
+                server_port: 7000,
+                transport: global,
+                ..Default::default()
+            },
+            transport: TransportSection::default(),
+            proxies,
+        }
+    }
+
+    fn connected(
+        transport: TransportMode,
+        requested: TransportMode,
+        udp_port: Option<u16>,
+    ) -> SessionEvent {
+        SessionEvent::Connected {
+            session_id: 1,
+            transport,
+            requested_transport: requested,
+            connected_at_ms: 1,
+            udp_port,
+        }
+    }
+
+    #[test]
+    fn fallback_clears_abandoned_transport() {
+        // 全局 udp + 隐式代理：回退到 tcp 后不能一直停在 Connecting
+        let cfg = client_config(TransportMode::Udp, vec![proxy("socks", None)]);
+        let mut status = GuiStatus::from_config(&cfg);
+        apply(&mut status, &SessionEvent::Connecting { transport: TransportMode::Udp });
+        apply(&mut status, &SessionEvent::Connecting { transport: TransportMode::Tcp });
+        apply(&mut status, &connected(TransportMode::Tcp, TransportMode::Udp, None));
+
+        assert_eq!(status.stage, Stage::Connected, "回退成功后聚合应为已连接");
+        let udp = status.sessions.iter().find(|s| s.transport == "udp").expect("udp session");
+        assert_eq!(udp.stage, Stage::Idle, "被放弃的 udp 会话应清零");
+        let tcp = status.sessions.iter().find(|s| s.transport == "tcp").expect("tcp session");
+        assert_eq!(tcp.stage, Stage::Connected);
+    }
+
+    #[test]
+    fn disconnected_only_affects_its_own_transport() {
+        let cfg = client_config(
+            TransportMode::Tcp,
+            vec![proxy("socks", Some(TransportMode::Udp)), proxy("ssh", None)],
+        );
+        let mut status = GuiStatus::from_config(&cfg);
+        apply(&mut status, &SessionEvent::Connecting { transport: TransportMode::Tcp });
+        apply(&mut status, &connected(TransportMode::Tcp, TransportMode::Tcp, None));
+        apply(&mut status, &SessionEvent::Connecting { transport: TransportMode::Udp });
+        apply(&mut status, &connected(TransportMode::Udp, TransportMode::Udp, Some(7001)));
+        assert_eq!(status.stage, Stage::Connected);
+
+        // udp 断开：不能把 tcp 会话也标成重连
+        apply(
+            &mut status,
+            &SessionEvent::Disconnected {
+                transport: TransportMode::Udp,
+                reason: "udp transport failed".into(),
+                retry_in_ms: Some(1000),
+            },
+        );
+        let tcp = status.sessions.iter().find(|s| s.transport == "tcp").expect("tcp session");
+        assert_eq!(tcp.stage, Stage::Connected, "tcp 会话不应被 udp 的断开影响");
+        let udp = status.sessions.iter().find(|s| s.transport == "udp").expect("udp session");
+        assert_eq!(udp.stage, Stage::Reconnecting);
     }
 }

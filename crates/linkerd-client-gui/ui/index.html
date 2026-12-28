@@ -122,11 +122,11 @@
             <table class="table">
               <thead>
                 <tr>
-                  <th>名称</th><th>类型</th><th>本地 → 远端</th><th>状态</th><th>累计</th>
+                  <th>名称</th><th>类型</th><th>承载层</th><th>本地 → 远端</th><th>状态</th><th>累计</th>
                 </tr>
               </thead>
               <tbody id="overview-proxies">
-                <tr class="empty"><td colspan="5">尚无代理</td></tr>
+                <tr class="empty"><td colspan="6">尚无代理</td></tr>
               </tbody>
             </table>
           </div>
@@ -145,12 +145,12 @@
             <table class="table">
               <thead>
                 <tr>
-                  <th>名称</th><th>类型</th><th>本地地址</th><th>远端端口</th>
+                  <th>名称</th><th>类型</th><th>承载层</th><th>本地地址</th><th>远端端口</th>
                   <th>注册状态</th><th>速率</th><th>入站</th><th>出站</th>
                 </tr>
               </thead>
               <tbody id="proxies-table">
-                <tr class="empty"><td colspan="8">尚无代理</td></tr>
+                <tr class="empty"><td colspan="9">尚无代理</td></tr>
               </tbody>
             </table>
           </div>
@@ -300,6 +300,7 @@
       </div>
       <footer class="modal-foot">
         <span class="modal-hint" id="editor-hint"></span>
+        <span class="muted tiny" id="editor-sessions"></span>
         <span class="spacer"></span>
         <button class="secondary" id="editor-validate" type="button">校验</button>
         <button class="secondary" id="editor-test" type="button">测试连接</button>

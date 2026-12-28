@@ -39,10 +39,10 @@ fn example_config() -> &'static str {
 bind_addr = "0.0.0.0"
 # 控制端口 (client 连这个)
 bind_port = 7000
-# UDP 隧道入口：仅 transport = "udp" 且需要与 bind_port 不同号时配置
+# UDP 隧道入口：不写默认 7001；写 0 = 关闭 UDP（服务端只监听 TCP）
 # XTCP 打洞不使用 server 的固定 UDP 端口
 # bind_udp_port = 7001
-# 隧道传输方式：tcp（默认）/ udp；udp 模式下仍保留 TCP 监听用于回退
+# 已弃用：历史单值开关，现在请用 bind_udp_port 表达是否监听 UDP
 # transport = "udp"
 # 鉴权 token，client 必须提供相同 token 才能握手
 # 不配 token = 任何客户端都能接入，仅限可信网络
@@ -80,7 +80,7 @@ enabled = true
 addr = "0.0.0.0"
 port = 7003
 
-# ---- UDP 隧道参数（仅 transport = "udp" 时生效）----
+# ---- UDP 隧道参数（UDP 监听开启时生效，即 bind_udp_port 非 0）----
 # [transport.udp]
 # mtu = 1200
 # window = 4194304
@@ -113,12 +113,20 @@ async fn main() -> anyhow::Result<()> {
 
     info!(config = %cli.config, "loading configuration");
     let cfg = linkerd_config::load_server(&cli.config)?;
+    let udp_desc = if cfg.common.udp_enabled() {
+        format!("{}:{}", cfg.common.bind_addr, cfg.common.effective_udp_port())
+    } else {
+        "off".to_string()
+    };
     info!(
-        bind = %format!("{}:{}", cfg.common.bind_addr, cfg.common.bind_port),
+        bind = %format!("tcp={}:{} udp={udp_desc}", cfg.common.bind_addr, cfg.common.bind_port),
         dashboard = %format!("{}:{}", cfg.dashboard.addr, cfg.dashboard.port),
         metrics = cfg.metrics.enabled,
         "configuration loaded"
     );
+    if cfg.common.transport.is_some() {
+        tracing::warn!("common.transport 已弃用，请改用 bind_udp_port（0 关闭 UDP）");
+    }
 
     if cli.dry_run {
         info!("✅ config validated successfully (dry-run mode)");

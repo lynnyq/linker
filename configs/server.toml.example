@@ -4,8 +4,9 @@
 [common]
 bind_addr = "0.0.0.0"
 bind_port = 7000
-# UDP 隧道端口（transport = "udp" 且希望与 bind_port 不同号时才填；
-# XTCP 的 P2P 打洞不使用这个端口，客户端会自己 bind 临时端口）
+# UDP 隧道端口：不写默认 7001（服务端默认同时监听 7000/tcp 与 7001/udp）
+# 写 0 = 彻底关闭 UDP，只保留 TCP
+# XTCP 的 P2P 打洞不使用这个端口，客户端会自己 bind 临时端口
 # bind_udp_port = 7001
 
 # HTTP 代理共享的 ingress 端口（所有 http proxy 按 Host 路由）
@@ -34,8 +35,7 @@ bind_port = 7000
 # udp_session_limit = 1024
 # udp_session_idle_secs = 60
 
-# 隧道传输方式（默认 tcp，行为与旧版本一致）
-# 跨境/高丢包链路可改 udp；TCP 端口仍会监听以便 client 回退
+# 已弃用：历史单值开关，现在是否监听 UDP 由 bind_udp_port 决定
 # transport = "udp"
 
 [dashboard]
@@ -49,7 +49,7 @@ enabled = true
 addr = "127.0.0.1"
 port = 7003
 
-# ---- UDP 传输层（transport = "udp" 时才读取）----
+# ---- UDP 传输层（UDP 监听开启时才会读取，即 bind_udp_port 非 0）----
 # [transport.udp]
 # mtu = 1200                # 公网保持 1200，避免 PMTU 黑洞
 # window = 4194304          # 接收窗口 4 MiB
