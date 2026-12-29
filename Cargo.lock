@@ -2262,6 +2262,7 @@ dependencies = [
  "linkerd-client",
  "linkerd-config",
  "linkerd-core",
+ "mac-notification-sys",
  "serde",
  "serde_json",
  "tauri",

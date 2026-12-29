@@ -480,11 +480,16 @@ pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<bool, String> {
 pub fn sync_autostart(app: &AppHandle, settings: &mut Settings) {
     use tauri_plugin_autostart::ManagerExt;
 
-    if let Ok(actual) = app.autolaunch().is_enabled()
-        && settings.autostart != actual
-    {
-        tracing::info!(autostart = actual, "开机自启状态以系统为准");
-        settings.autostart = actual;
+    if let Ok(actual) = app.autolaunch().is_enabled() {
+        // 已开启时重写一次启动项：老版本注册时没带 `--autostart`，
+        // 不刷新的话这次登录拉起不会自动连接
+        if actual && let Err(e) = app.autolaunch().enable() {
+            tracing::warn!("刷新开机自启项失败: {e}");
+        }
+        if settings.autostart != actual {
+            tracing::info!(autostart = actual, "开机自启状态以系统为准");
+            settings.autostart = actual;
+        }
     }
 }
 

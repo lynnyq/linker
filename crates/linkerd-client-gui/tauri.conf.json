@@ -12,10 +12,10 @@
       {
         "label": "main",
         "title": "Linker",
-        "width": 960,
-        "height": 640,
+        "width": 1200,
+        "height": 800,
         "minWidth": 780,
-        "minHeight": 520,
+        "minHeight": 660,
         "center": true,
         "visible": false,
         "resizable": true

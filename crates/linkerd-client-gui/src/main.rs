@@ -23,6 +23,19 @@ use crate::settings::WindowBounds;
 /// 退出流程是否已经启动（避免 ExitRequested 被反复拦截）
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 开机自启时附加的启动参数：据此判断本次是登录拉起，自动连接上次的配置档
+const AUTOSTART_FLAG: &str = "--autostart";
+
+/// macOS 的系统通知按 bundle 标识归属应用，先绑定到自身 bundle，
+/// 弹窗左侧才会显示应用图标（未打包运行时会失败，保持系统默认即可）
+#[cfg(target_os = "macos")]
+fn bind_notification_owner(app: &tauri::AppHandle) {
+    let bundle_id = app.config().identifier.clone();
+    if let Err(e) = mac_notification_sys::set_application(&bundle_id) {
+        tracing::debug!(%bundle_id, error = ?e, "绑定通知归属应用失败");
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         // 单实例必须最先注册：第二个实例启动时唤出已有窗口
@@ -31,7 +44,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec![AUTOSTART_FLAG]),
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -67,16 +80,34 @@ fn main() {
             logging::init(state.logs.clone())?;
             state.logs.attach(handle.clone());
 
+            // 通知必须先绑定归属应用，否则弹窗左侧没有 Linker 图标
+            #[cfg(target_os = "macos")]
+            bind_notification_owner(&handle);
+
             // 开机自启以系统实际状态为准，修正 settings.json 里的快照
             state.with_settings_mut(|s| commands::sync_autostart(&handle, s));
             state.persist_settings_now();
 
-            // 恢复上次窗口几何
+            // 恢复上次窗口几何。旧版本默认窗口更小，这类几何已低于当前最小尺寸，
+            // 直接丢弃并按默认尺寸打开，避免升级后仍是挤在一起的小窗口
             if let Some(bounds) = state.initial_window()
                 && let Some(window) = app.get_webview_window("main")
             {
-                let _ = window.set_size(tauri::PhysicalSize::new(bounds.width, bounds.height));
-                let _ = window.set_position(tauri::PhysicalPosition::new(bounds.x, bounds.y));
+                let scale = window.scale_factor().unwrap_or(1.0);
+                let minimum = app
+                    .config()
+                    .app
+                    .windows
+                    .first()
+                    .map(|w| (w.min_width.unwrap_or(0.0), w.min_height.unwrap_or(0.0)));
+                let fits_minimum = minimum.is_none_or(|(min_width, min_height)| {
+                    bounds.width as f64 >= min_width * scale
+                        && bounds.height as f64 >= min_height * scale
+                });
+                if fits_minimum {
+                    let _ = window.set_size(tauri::PhysicalSize::new(bounds.width, bounds.height));
+                    let _ = window.set_position(tauri::PhysicalPosition::new(bounds.x, bounds.y));
+                }
             }
 
             app.manage(state);
@@ -84,6 +115,17 @@ fn main() {
             events::spawn(handle.clone());
             traffic::spawn(handle.clone());
             update::spawn_startup_check(handle.clone());
+
+            // 登录拉起时自动连上上次选中的配置档，省掉手动点「连接」
+            if std::env::args().any(|arg| arg == AUTOSTART_FLAG) {
+                let app = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app.state::<state::AppState>();
+                    if let Err(e) = commands::do_connect(&state, None).await {
+                        tracing::warn!("开机自启自动连接失败: {e}");
+                    }
+                });
+            }
 
             // 兜底：前端脚本异常时也要让窗口出现，避免"启动了但看不到"
             let fallback = handle.clone();
@@ -151,6 +193,9 @@ fn main() {
                 app.state::<state::AppState>().persist_window();
                 tracing::info!("Linker 已退出");
             }
+            // 窗口收进托盘后点 Dock 图标，macOS 只会发这个事件：把主窗口重新唤出
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { has_visible_windows: false, .. } => tray::show_main_window(app),
             _ => {}
         });
 }

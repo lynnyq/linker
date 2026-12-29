@@ -59,8 +59,6 @@ async fn handle(app: &AppHandle, event: SessionEvent) {
 
 /// 连接建立 / 意外断开 / 连续重连失败时弹系统通知（用户主动停止不打扰）
 async fn maybe_notify(app: &AppHandle, event: &SessionEvent) {
-    use tauri_plugin_notification::NotificationExt;
-
     match event {
         SessionEvent::Connected { .. } => {
             DISCONNECT_NOTIFIED.store(false, Ordering::SeqCst);
@@ -101,9 +99,54 @@ async fn maybe_notify(app: &AppHandle, event: &SessionEvent) {
         _ => return,
     };
 
+    notify(app, title, &body);
+}
+
+/// 弹系统通知。macOS 上显式指定应用图标：系统按 bundle 归属取图标，
+/// 归属缺失或缓存异常时弹窗左侧会是空白
+#[cfg(target_os = "macos")]
+fn notify(_app: &AppHandle, title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    // 送达前会阻塞到系统确认，挪到阻塞线程，避免拖住会话事件循环
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        let icon = app_icon_path();
+        let mut notification = mac_notification_sys::Notification::new();
+        notification.title(&title).message(&body);
+        if let Some(icon) = icon.as_deref() {
+            notification.app_icon(icon);
+        }
+        if let Err(e) = notification.send() {
+            tracing::debug!("发送系统通知失败: {e}");
+        }
+    }));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         tracing::debug!("发送系统通知失败: {e}");
     }
+}
+
+/// 通知图标：打包运行时取 bundle 内的 icon.icns，开发期把内嵌 PNG 落到临时目录
+#[cfg(target_os = "macos")]
+fn app_icon_path() -> Option<String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bundle) = exe.parent().and_then(|p| p.parent())
+    {
+        let icns = bundle.join("Resources/icon.icns");
+        if icns.is_file() {
+            return Some(icns.to_string_lossy().into_owned());
+        }
+    }
+
+    let path = std::env::temp_dir().join("com.linker.client-notification-icon.png");
+    if !path.is_file() {
+        std::fs::write(&path, include_bytes!("../icons/icon.png")).ok()?;
+    }
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// 事件 → 状态机的唯一落点

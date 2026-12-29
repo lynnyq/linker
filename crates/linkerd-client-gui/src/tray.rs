@@ -19,11 +19,27 @@ const PROFILE_PREFIX: &str = "profile:";
 /// 没有配置档时的占位项 id（不可点，仅用于让子菜单不空）
 const NO_PROFILE_ID: &str = "profile:none";
 
+/// macOS 菜单栏图标按 22pt 显示，44px 的 2 倍图才能在高分屏上保持清晰且不被放大；
+/// Windows/Linux 的托盘图标以 32px 为常见系统尺寸，避免被大幅缩放后发虚。
+#[cfg(target_os = "macos")]
+mod assets {
+    pub const OK: &[u8] = include_bytes!("../icons/tray-ok.png");
+    pub const WARN: &[u8] = include_bytes!("../icons/tray-warn.png");
+    pub const IDLE: &[u8] = include_bytes!("../icons/tray-idle.png");
+}
+
+#[cfg(not(target_os = "macos"))]
+mod assets {
+    pub const OK: &[u8] = include_bytes!("../icons/tray-ok-32.png");
+    pub const WARN: &[u8] = include_bytes!("../icons/tray-warn-32.png");
+    pub const IDLE: &[u8] = include_bytes!("../icons/tray-idle-32.png");
+}
+
 fn icon(stage: Stage) -> Image<'static> {
     let bytes: &'static [u8] = match stage {
-        Stage::Connected => include_bytes!("../icons/tray-ok.png"),
-        Stage::Connecting | Stage::Reconnecting => include_bytes!("../icons/tray-warn.png"),
-        Stage::Idle | Stage::Stopping => include_bytes!("../icons/tray-idle.png"),
+        Stage::Connected => assets::OK,
+        Stage::Connecting | Stage::Reconnecting => assets::WARN,
+        Stage::Idle | Stage::Stopping => assets::IDLE,
     };
     Image::from_bytes(bytes).expect("内嵌托盘图标应可解码")
 }
